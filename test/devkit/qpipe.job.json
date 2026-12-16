@@ -1,0 +1,22 @@
+{
+  "name": "QPipe.h: compile against core-lite's real QPI, contract-verify, and the 70 core tests in core's own framework",
+  "stages": [
+    "compile",
+    "verify",
+    "unit"
+  ],
+  "testFilter": "ContractQPipe.*",
+  "inputs": [
+    {
+      "role": "contract",
+      "file": "QPipe.h",
+      "sha256": "f0852c0686e8dd7d956780341cfd67aeb4e6312a4fb9c331d3a40c44124f84cc"
+    },
+    {
+      "role": "test",
+      "file": "test/devkit/contract_qpipe.cpp",
+      "sha256": "a21fad28801d09cd2756c832e3fbb2d447c9265605442ae11e3d914d96e7377a"
+    }
+  ],
+  "isolateTests": true
+}

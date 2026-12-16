@@ -3129,6 +3129,8 @@ protected:
     // app (a plain transfer, a wrong log index) or during an oracle outage. Only the seller can lose by
     // confirming, so nothing else is checked: the reservation settles exactly as if the proof had passed.
     // Works while the reservation exists (reserved or being verified), also after its deadline.
+public:
+    // ConfirmPayment's input and output types must be public for wallets, tools and core tests
     struct ConfirmPayment_input
     {
         uint64 reservationId;
