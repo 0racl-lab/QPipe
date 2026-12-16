@@ -97,7 +97,7 @@ constexpr uint64 QPIPE_MAX_OFFERS = 4096;
 constexpr uint64 QPIPE_MAX_REQUESTS = 4096;
 constexpr uint64 QPIPE_MAX_RESERVATIONS = 8192;
 constexpr uint64 QPIPE_MAX_TOKENS = 16;
-constexpr uint64 QPIPE_MAX_USED_PAYMENTS = 262144;
+constexpr uint64 QPIPE_MAX_USED_PAYMENTS = 32768;    // defence in depth: each proof is already bound to one reservation
 constexpr uint64 QPIPE_LIST_PAGE = 8;
 
 // Compile-time bounds no vote can exceed
@@ -110,7 +110,7 @@ constexpr uint64 QPIPE_MAX_OFFER_QU = 10000000000000ULL;   // absolute ceiling f
 constexpr uint64 QPIPE_MIN_FILL_QU = 1000000ULL;
 constexpr uint64 QPIPE_MIN_PAYMENT_MICRO = 100000ULL;      // 0.10 USDT minimum per trade
 constexpr uint64 QPIPE_TAG_MODULUS = 9999ULL;              // tag adds 0.000001 .. 0.009999 USDT
-constexpr uint64 QPIPE_USED_PAYMENT_KEEP_EPOCHS = 52;
+constexpr uint64 QPIPE_USED_PAYMENT_KEEP_EPOCHS = 4;
 constexpr uint32 QPIPE_ORACLE_TIMEOUT_MS = 60000;
 constexpr uint64 QPIPE_PAYMENT_REF_SIZE = 64;
 constexpr uint64 QPIPE_MAX_LOG_INDEX = 1000000ULL;         // EVM: a receipt never has this many logs; keeps index + 1 in range
@@ -119,6 +119,14 @@ constexpr uint64 QPIPE_MAX_GRACE_TICKS = 86400;
 constexpr uint64 QPIPE_MAX_BUYER_FAILURES_CAP = 20;
 constexpr uint64 QPIPE_MIN_WINDOW_TICKS = 60;
 constexpr uint64 QPIPE_MAX_WINDOW_TICKS = 86400;
+constexpr uint64 QPIPE_MAX_FRONTEND_FEE_BPS = 50;           // 0.5%, fixed: no vote can raise it
+constexpr uint64 QPIPE_DEFAULT_ACTION_FEE = 100;
+constexpr uint64 QPIPE_MAX_ACTION_FEE = 1000000;
+constexpr uint64 QPIPE_DEFAULT_RESERVE_TARGET = 1000000000ULL;   // 1B QU
+constexpr uint64 QPIPE_MAX_RESERVE_TARGET = 10000000000000ULL;
+constexpr uint64 QPIPE_DEFAULT_BOND_BURN_PERCENT = 25;
+constexpr uint64 QPIPE_MIN_BOND_BURN_PERCENT = 10;          // self-dealing must always cost something
+constexpr uint64 QPIPE_MAX_BOND_BURN_PERCENT = 50;
 
 // Market price (Price oracle subscription, QUBIC/USDT)
 constexpr uint8 QPIPE_PRICE_FIXED = 0;
@@ -190,7 +198,10 @@ constexpr uint64 QPIPE_GOV_DISABLE_TOKEN = 14;             // value = token inde
 constexpr uint64 QPIPE_GOV_CANDIDATE_FEE = 15;
 constexpr uint64 QPIPE_GOV_MAX_PRICE_AGE_TICKS = 16;
 constexpr uint64 QPIPE_GOV_PRICE_SOURCE = 17;              // value = QPIPE_PRICE_SOURCE_*; used from the next subscription
-constexpr uint64 QPIPE_GOV_VARIABLE_COUNT = 18;
+constexpr uint64 QPIPE_GOV_ACTION_FEE = 18;
+constexpr uint64 QPIPE_GOV_RESERVE_TARGET = 19;
+constexpr uint64 QPIPE_GOV_BOND_BURN_PERCENT = 20;
+constexpr uint64 QPIPE_GOV_VARIABLE_COUNT = 21;
 
 // Payment rails (0 is never valid, so zeroed records match no rail)
 constexpr uint8 QPIPE_RAIL_EVM_LOG = 1;
@@ -252,6 +263,8 @@ constexpr uint32 QPIPE_LOG_PIPED = 14;                  // amount = asset units 
 constexpr uint32 QPIPE_LOG_PIPE_FALLBACK = 15;          // swap not possible: amount = QU delivered instead
 constexpr uint32 QPIPE_LOG_PIPE_STRANDED = 16;          // bought but not yet passed on: refId = stranded id
 constexpr uint32 QPIPE_LOG_SELLER_CONFIRMED = 17;       // the seller confirmed the payment; settled without an oracle proof
+constexpr uint32 QPIPE_LOG_OFFER_EVICTED = 18;          // table full: this idle offer was the smallest, its QU returned
+constexpr uint32 QPIPE_LOG_REQUEST_EVICTED = 19;        // table full: this idle request had the smallest bond, returned
 
 // ERC-20 Transfer(address,address,uint256) topic, as four big-endian 64-bit words
 constexpr uint64 QPIPE_TRANSFER_TOPIC_0 = 0xddf252ad1be2c89bULL;
@@ -326,6 +339,9 @@ public:
         uint64 candidateFee;        // QU burned per token candidate
         uint64 maxPriceAgeTicks;    // market price older than this can't be used
         uint64 priceSource;         // QPIPE_PRICE_SOURCE_*
+        uint64 actionFee;           // QU burned per refused call, cancel and proof
+        uint64 reserveTarget;       // while the execution fee reserve is below this, END_EPOCH burns more
+        uint64 bondBurnPercent;     // share of a forfeited bond burned, so self-dealing costs QU
     };
 
     struct Offer
@@ -404,6 +420,8 @@ public:
         uint64 swapAssetName;
         sint64 swapMinOut;          // minimum asset units, else QU is delivered
         uint64 price;               // micro-units per 1M QU this trade was made at
+        id frontend;                // the frontend that brought the taker (NULL_ID = none)
+        uint64 frontendFee;         // QU paid to it on settlement only, out of quLocked
     };
 
     struct PricePoint
@@ -488,6 +506,10 @@ public:
         uint32 lastHistoryTick;
         Array<TradeRecord, QPIPE_TRADE_HISTORY> tradeHistory;   // ring, as above
         uint64 tradeHistoryCount;
+        sint64 totalActionFees;     // action fees burned (also in totalBurned)
+        sint64 totalFrontendFees;   // paid to frontends
+        sint64 totalBondsBurned;    // forfeited-bond shares burned (also in totalBurned)
+        uint64 totalEvicted;        // offers and requests replaced by larger ones while the table was full
     };
 
     // ------------------------------------------------------------------ I/O
@@ -530,6 +552,8 @@ public:
         id swapAssetIssuer;         // optional pipe target: deliver as this QSwap asset
         uint64 swapAssetName;       // 0 = deliver QU
         sint64 swapMinOut;          // minimum asset units the buyer accepts
+        id frontend;                // optional: the frontend paid on settlement
+        uint64 frontendFeeBps;      // its fee, at most QPIPE_MAX_FRONTEND_FEE_BPS; out of the QU the buyer gets
     };
     struct Reserve_output
     {
@@ -580,6 +604,8 @@ public:
         uint64 requestId;
         uint64 quAmount;
         uint8 tokenIndex;
+        id frontend;                // optional: the frontend paid on settlement
+        uint64 frontendFeeBps;      // its fee, at most QPIPE_MAX_FRONTEND_FEE_BPS; paid by the seller on top
     };
     struct FillBuyRequest_output
     {
@@ -775,6 +801,11 @@ public:
         sint64 totalFees;
         sint64 totalBurned;
         sint64 totalDividends;
+        sint64 feeReserve;          // this contract's execution fee reserve now
+        sint64 totalActionFees;
+        sint64 totalFrontendFees;
+        sint64 totalBondsBurned;
+        uint64 totalEvicted;
     };
 
     struct IsPaymentUsed_input
@@ -1247,10 +1278,194 @@ protected:
         }
     }
 
+    // Keep the action fee from a refused (or fee-only) call: burn min(paid, actionFee) into the execution fee
+    // reserve and return the rest. Refusals and cancels then cost a little QU, so nobody can drain the reserve
+    // with free calls. Oracle-side refusals never come here: those are refunded in full.
+    struct KeepActionFee_input
+    {
+        id who;
+        sint64 paid;
+    };
+    struct KeepActionFee_output
+    {
+        sint64 kept;
+    };
+    PRIVATE_PROCEDURE(KeepActionFee)
+    {
+        output.kept = 0;
+        if (input.paid <= 0)
+        {
+            return;
+        }
+        output.kept = (sint64)state.get().params.actionFee;
+        if (output.kept > input.paid)
+        {
+            output.kept = input.paid;
+        }
+        if (output.kept > 0 && qpi.burn(output.kept) >= 0)
+        {
+            state.mut().totalBurned += output.kept;
+            state.mut().totalActionFees += output.kept;
+        }
+        else
+        {
+            output.kept = 0;
+        }
+        if (input.paid > output.kept)
+        {
+            qpi.transfer(input.who, input.paid - output.kept);
+        }
+    }
+
+    // Pay `amount` QU to `who`, burning up to `owed` of it first (the part of the action fee not paid up front).
+    struct PayLessOwedFee_input
+    {
+        id who;
+        sint64 amount;
+        sint64 owed;
+    };
+    struct PayLessOwedFee_output
+    {
+        sint64 burned;
+    };
+    PRIVATE_PROCEDURE(PayLessOwedFee)
+    {
+        output.burned = input.owed;
+        if (output.burned > input.amount)
+        {
+            output.burned = input.amount;
+        }
+        if (output.burned > 0 && qpi.burn(output.burned) >= 0)
+        {
+            state.mut().totalBurned += output.burned;
+            state.mut().totalActionFees += output.burned;
+        }
+        else
+        {
+            output.burned = 0;
+        }
+        if (input.amount > output.burned)
+        {
+            qpi.transfer(input.who, input.amount - output.burned);
+        }
+    }
+
+    // A full offer table can't be held hostage by many small offers: a new offer larger than the smallest idle
+    // one (nothing reserved) replaces it, and that seller gets all their QU back. Same for requests, by bond.
+    struct EvictSmallestOffer_input
+    {
+        uint64 newAmount;
+    };
+    struct EvictSmallestOffer_output
+    {
+        bit evicted;
+    };
+    struct EvictSmallestOffer_locals
+    {
+        sint64 idx;
+        sint64 best;
+        uint64 bestAmount;
+        Offer offer;
+        QPIPELogger log;
+    };
+    PRIVATE_PROCEDURE_WITH_LOCALS(EvictSmallestOffer)
+    {
+        output.evicted = false;
+        locals.best = NULL_INDEX;
+        locals.bestAmount = input.newAmount;
+        locals.idx = state.get().offers.nextElementIndex(NULL_INDEX);
+        while (locals.idx != NULL_INDEX)
+        {
+            locals.offer = state.get().offers.value(locals.idx);
+            if (locals.offer.quReserved == 0 && locals.offer.quAvailable < locals.bestAmount)
+            {
+                locals.best = locals.idx;
+                locals.bestAmount = locals.offer.quAvailable;
+            }
+            locals.idx = state.get().offers.nextElementIndex(locals.idx);
+        }
+        if (locals.best == NULL_INDEX)
+        {
+            return;
+        }
+        locals.offer = state.get().offers.value(locals.best);
+        locals.log._contractIndex = SELF_INDEX;
+        locals.log._type = QPIPE_LOG_OFFER_EVICTED;
+        locals.log.refId = state.get().offers.key(locals.best);
+        locals.log.actor = locals.offer.seller;
+        locals.log.amount = (sint64)locals.offer.quAvailable;
+        state.mut().offers.removeByIndex(locals.best);
+        state.mut().offers.cleanupIfNeeded();
+        state.mut().totalEvicted = state.get().totalEvicted + 1;
+        if (locals.offer.quAvailable > 0)
+        {
+            qpi.transfer(locals.offer.seller, (sint64)locals.offer.quAvailable);
+        }
+        LOG_INFO(locals.log);
+        output.evicted = true;
+    }
+
+    struct EvictSmallestRequest_input
+    {
+        uint64 newBond;
+    };
+    struct EvictSmallestRequest_output
+    {
+        bit evicted;
+    };
+    struct EvictSmallestRequest_locals
+    {
+        sint64 idx;
+        sint64 best;
+        uint64 bestBond;
+        BuyRequest req;
+        QPIPELogger log;
+    };
+    PRIVATE_PROCEDURE_WITH_LOCALS(EvictSmallestRequest)
+    {
+        output.evicted = false;
+        locals.best = NULL_INDEX;
+        locals.bestBond = input.newBond;
+        locals.idx = state.get().requests.nextElementIndex(NULL_INDEX);
+        while (locals.idx != NULL_INDEX)
+        {
+            locals.req = state.get().requests.value(locals.idx);
+            if (locals.req.activeFills == 0 && locals.req.bondRemaining < locals.bestBond)
+            {
+                locals.best = locals.idx;
+                locals.bestBond = locals.req.bondRemaining;
+            }
+            locals.idx = state.get().requests.nextElementIndex(locals.idx);
+        }
+        if (locals.best == NULL_INDEX)
+        {
+            return;
+        }
+        locals.req = state.get().requests.value(locals.best);
+        locals.log._contractIndex = SELF_INDEX;
+        locals.log._type = QPIPE_LOG_REQUEST_EVICTED;
+        locals.log.refId = state.get().requests.key(locals.best);
+        locals.log.actor = locals.req.buyer;
+        locals.log.amount = (sint64)locals.req.bondRemaining;
+        state.mut().requests.removeByIndex(locals.best);
+        state.mut().requests.cleanupIfNeeded();
+        state.mut().totalEvicted = state.get().totalEvicted + 1;
+        if (locals.req.bondRemaining > 0)
+        {
+            qpi.transfer(locals.req.buyer, (sint64)locals.req.bondRemaining);
+        }
+        LOG_INFO(locals.log);
+        output.evicted = true;
+    }
+
     // ---------------------------------------------------------- procedures
 
     struct CreateOffer_locals
     {
+        EvictSmallestOffer_input evictIn;
+        EvictSmallestOffer_output evictOut;
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         CheckAddress_input addrIn;
         CheckTokenMask_input maskIn;
         CheckTokenMask_output maskOut;
@@ -1311,14 +1526,18 @@ protected:
         }
         if (locals.rc == QPIPE_OK && state.get().offers.population() >= QPIPE_MAX_OFFERS)
         {
-            locals.rc = QPIPE_ERR_CAPACITY;
+            locals.evictIn.newAmount = (uint64)qpi.invocationReward();
+            CALL(EvictSmallestOffer, locals.evictIn, locals.evictOut);
+            if (!locals.evictOut.evicted)
+            {
+                locals.rc = QPIPE_ERR_CAPACITY;
+            }
         }
         if (locals.rc != QPIPE_OK)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.returnCode = locals.rc;
             return;
         }
@@ -1360,16 +1579,22 @@ protected:
 
     struct CancelOffer_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
+        PayLessOwedFee_input owedIn;
+        PayLessOwedFee_output owedOut;
         Offer offer;
         QPIPELogger log;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(CancelOffer)
     {
-        if (qpi.invocationReward() > 0)
-        {
-            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-        }
+        // the action fee is kept even when the cancel is refused; anything above it is returned. A cancel sent
+        // with less pays the rest out of the QU it gets back.
+        locals.keepIn.who = qpi.invocator();
+        locals.keepIn.paid = qpi.invocationReward();
+        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
+        locals.owedIn.owed = (sint64)state.get().params.actionFee - locals.keepOut.kept;
         if (!state.get().offers.get(input.offerId, locals.offer))
         {
             output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -1382,7 +1607,9 @@ protected:
         }
         if (locals.offer.quAvailable > 0)
         {
-            qpi.transfer(locals.offer.seller, (sint64)locals.offer.quAvailable);
+            locals.owedIn.who = locals.offer.seller;
+            locals.owedIn.amount = (sint64)locals.offer.quAvailable;
+            CALL(PayLessOwedFee, locals.owedIn, locals.owedOut);
         }
         locals.log._contractIndex = SELF_INDEX;
         locals.log._type = QPIPE_LOG_OFFER_CANCELLED;
@@ -1407,6 +1634,8 @@ protected:
 
     struct Reserve_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         CheckAddress_input addrIn;
         CheckAddress_output addrOut;
         CheckToken_input tokIn;
@@ -1495,6 +1724,12 @@ protected:
                 locals.rc = QPIPE_ERR_ADDRESS;
             }
         }
+        // a frontend fee is capped by the contract and needs someone to pay it to
+        if (locals.rc == QPIPE_OK && (input.frontendFeeBps > QPIPE_MAX_FRONTEND_FEE_BPS
+            || (input.frontendFeeBps > 0 && input.frontend == NULL_ID)))
+        {
+            locals.rc = QPIPE_ERR_INVALID_INPUT;
+        }
         if (locals.rc == QPIPE_OK)
         {
             locals.pairData.sellerAddr = locals.offer.sellerAddr;
@@ -1510,7 +1745,8 @@ protected:
             locals.pipeIn.assetIssuer = input.swapAssetIssuer;
             locals.pipeIn.assetName = input.swapAssetName;
             locals.pipeIn.minOut = input.swapMinOut;
-            locals.pipeIn.deliveredQu = input.quAmount - div(input.quAmount * state.get().params.takerFeeBps, 10000ULL);
+            locals.pipeIn.deliveredQu = input.quAmount - div(input.quAmount * state.get().params.takerFeeBps, 10000ULL)
+                - div(input.quAmount * input.frontendFeeBps, 10000ULL);
             locals.pipeIn.checkQuote = true;
             CALL(CheckSwapTarget, locals.pipeIn, locals.pipeOut);
             locals.rc = locals.pipeOut.returnCode;
@@ -1530,10 +1766,9 @@ protected:
         }
         if (locals.rc != QPIPE_OK)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.returnCode = locals.rc;
             return;
         }
@@ -1550,6 +1785,8 @@ protected:
         locals.res.tradeQu = input.quAmount;
         locals.res.quLocked = input.quAmount;
         locals.res.fee = div(input.quAmount * state.get().params.takerFeeBps, 10000ULL);
+        locals.res.frontend = input.frontend;
+        locals.res.frontendFee = div(input.quAmount * input.frontendFeeBps, 10000ULL);
         locals.res.bond = locals.bond;
         locals.res.requiredMicro = requiredMicroFor(input.quAmount, locals.priceOut.price, locals.resId);
         locals.res.price = locals.priceOut.price;
@@ -1600,6 +1837,10 @@ protected:
 
     struct CreateBuyRequest_locals
     {
+        EvictSmallestRequest_input evictIn;
+        EvictSmallestRequest_output evictOut;
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         CheckAddress_input addrIn;
         CheckTokenMask_input maskIn;
         CheckTokenMask_output maskOut;
@@ -1682,14 +1923,18 @@ protected:
         }
         if (locals.rc == QPIPE_OK && state.get().requests.population() >= QPIPE_MAX_REQUESTS)
         {
-            locals.rc = QPIPE_ERR_CAPACITY;
+            locals.evictIn.newBond = locals.bond;
+            CALL(EvictSmallestRequest, locals.evictIn, locals.evictOut);
+            if (!locals.evictOut.evicted)
+            {
+                locals.rc = QPIPE_ERR_CAPACITY;
+            }
         }
         if (locals.rc != QPIPE_OK)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.returnCode = locals.rc;
             return;
         }
@@ -1739,16 +1984,22 @@ protected:
 
     struct CancelBuyRequest_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
+        PayLessOwedFee_input owedIn;
+        PayLessOwedFee_output owedOut;
         BuyRequest req;
         QPIPELogger log;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(CancelBuyRequest)
     {
-        if (qpi.invocationReward() > 0)
-        {
-            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-        }
+        // the action fee is kept even when the cancel is refused; anything above it is returned. A cancel sent
+        // with less pays the rest out of the QU it gets back.
+        locals.keepIn.who = qpi.invocator();
+        locals.keepIn.paid = qpi.invocationReward();
+        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
+        locals.owedIn.owed = (sint64)state.get().params.actionFee - locals.keepOut.kept;
         if (!state.get().requests.get(input.requestId, locals.req))
         {
             output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -1761,7 +2012,9 @@ protected:
         }
         if (locals.req.bondRemaining > 0)
         {
-            qpi.transfer(locals.req.buyer, (sint64)locals.req.bondRemaining);
+            locals.owedIn.who = locals.req.buyer;
+            locals.owedIn.amount = (sint64)locals.req.bondRemaining;
+            CALL(PayLessOwedFee, locals.owedIn, locals.owedOut);
         }
         locals.log._contractIndex = SELF_INDEX;
         locals.log._type = QPIPE_LOG_REQUEST_CANCELLED;
@@ -1787,6 +2040,9 @@ protected:
 
     struct FillBuyRequest_locals
     {
+        uint64 frontendFee;
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         CheckAddress_input addrIn;
         CheckAddress_output addrOut;
         CheckToken_input tokIn;
@@ -1877,6 +2133,11 @@ protected:
                 locals.rc = QPIPE_ERR_ADDRESS;
             }
         }
+        if (locals.rc == QPIPE_OK && (input.frontendFeeBps > QPIPE_MAX_FRONTEND_FEE_BPS
+            || (input.frontendFeeBps > 0 && input.frontend == NULL_ID)))
+        {
+            locals.rc = QPIPE_ERR_INVALID_INPUT;
+        }
         if (locals.rc == QPIPE_OK)
         {
             locals.pairData.sellerAddr = input.sellerAddr;
@@ -1888,7 +2149,8 @@ protected:
             }
         }
         locals.fee = div(input.quAmount * state.get().params.takerFeeBps, 10000ULL);
-        if (locals.rc == QPIPE_OK && qpi.invocationReward() < (sint64)(input.quAmount + locals.fee))
+        locals.frontendFee = div(input.quAmount * input.frontendFeeBps, 10000ULL);
+        if (locals.rc == QPIPE_OK && qpi.invocationReward() < (sint64)(input.quAmount + locals.fee + locals.frontendFee))
         {
             locals.rc = QPIPE_ERR_FEE;
         }
@@ -1917,10 +2179,9 @@ protected:
         }
         if (locals.rc != QPIPE_OK)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.returnCode = locals.rc;
             return;
         }
@@ -1949,8 +2210,10 @@ protected:
         locals.res.sourceId = input.requestId;
         locals.res.sourceType = QPIPE_SRC_REQUEST;
         locals.res.tradeQu = input.quAmount;
-        locals.res.quLocked = input.quAmount + locals.fee;   // the taker (seller) pays the fee on top
+        locals.res.quLocked = input.quAmount + locals.fee + locals.frontendFee;   // the taker (seller) pays the fees on top
         locals.res.fee = locals.fee;
+        locals.res.frontend = input.frontend;
+        locals.res.frontendFee = locals.frontendFee;
         locals.res.bond = locals.bondShare;
         locals.res.requiredMicro = requiredMicroFor(input.quAmount, locals.priceOut.price, locals.resId);
         locals.res.price = locals.priceOut.price;
@@ -1982,9 +2245,9 @@ protected:
         locals.req.activeFills = locals.req.activeFills + 1;
         state.mut().requests.set(input.requestId, locals.req);
 
-        if (qpi.invocationReward() > (sint64)(input.quAmount + locals.fee))
+        if (qpi.invocationReward() > (sint64)(input.quAmount + locals.fee + locals.frontendFee))
         {
-            qpi.transfer(qpi.invocator(), qpi.invocationReward() - (sint64)(input.quAmount + locals.fee));
+            qpi.transfer(qpi.invocator(), qpi.invocationReward() - (sint64)(input.quAmount + locals.fee + locals.frontendFee));
         }
         locals.log._contractIndex = SELF_INDEX;
         locals.log._type = QPIPE_LOG_RESERVED;
@@ -2001,6 +2264,8 @@ protected:
 
     struct SubmitPayment_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         Reservation res;
         Token token;
         OI::EvmLogRead::OracleQuery evmQuery;
@@ -2108,7 +2373,7 @@ protected:
                 locals.rc = QPIPE_ERR_TOKEN;
             }
         }
-        if (locals.rc == QPIPE_OK && qpi.invocationReward() < locals.oracleFee)
+        if (locals.rc == QPIPE_OK && qpi.invocationReward() < locals.oracleFee + (sint64)state.get().params.actionFee)
         {
             locals.rc = QPIPE_ERR_FEE;
         }
@@ -2126,10 +2391,9 @@ protected:
         }
         if (locals.rc != QPIPE_OK)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.queryId = NULL_INDEX;
             output.authQueryId = NULL_INDEX;
             output.returnCode = locals.rc;
@@ -2172,6 +2436,12 @@ protected:
             output.returnCode = QPIPE_ERR_ORACLE;
             return;
         }
+        // queries sent: the action fee is burned like on every proof
+        if (state.get().params.actionFee > 0 && qpi.burn((sint64)state.get().params.actionFee) >= 0)
+        {
+            state.mut().totalBurned += (sint64)state.get().params.actionFee;
+            state.mut().totalActionFees += (sint64)state.get().params.actionFee;
+        }
 
         if (locals.res.proofInTime == 0)
         {
@@ -2194,16 +2464,17 @@ protected:
         {
             // the second query could not be sent: resolve as an oracle-side failure when the first answers
             locals.res.transferVerdict = QPIPE_VERDICT_ORACLE_FAIL;
-            if (qpi.invocationReward() > OI::EvmLogRead::getQueryFee(locals.authQuery))
+            if (qpi.invocationReward() > OI::EvmLogRead::getQueryFee(locals.authQuery) + (sint64)state.get().params.actionFee)
             {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward() - OI::EvmLogRead::getQueryFee(locals.authQuery));
+                qpi.transfer(qpi.invocator(), qpi.invocationReward() - OI::EvmLogRead::getQueryFee(locals.authQuery)
+                    - (sint64)state.get().params.actionFee);
             }
         }
         state.mut().reservations.set(input.reservationId, locals.res);
 
-        if (locals.queryId >= 0 && qpi.invocationReward() > locals.oracleFee)
+        if (locals.queryId >= 0 && qpi.invocationReward() > locals.oracleFee + (sint64)state.get().params.actionFee)
         {
-            qpi.transfer(qpi.invocator(), qpi.invocationReward() - locals.oracleFee);
+            qpi.transfer(qpi.invocator(), qpi.invocationReward() - locals.oracleFee - (sint64)state.get().params.actionFee);
         }
         locals.log._contractIndex = SELF_INDEX;
         locals.log._type = QPIPE_LOG_PROOF_SUBMITTED;
@@ -2233,6 +2504,7 @@ protected:
         BuyRequest req;
         PairKeyData pairData;
         uint64 keeperShare;
+        uint64 burnShare;
         QPIPELogger log;
     };
 
@@ -2303,9 +2575,21 @@ protected:
         {
             qpi.transfer(input.keeper, (sint64)locals.keeperShare);
         }
-        if (locals.res.bond > locals.keeperShare)
+        // part of the bond is burned, so reserving your own offer (or filling your own request) to occupy
+        // reservation slots costs QU even when you are also the seller collecting the rest
+        locals.burnShare = div(locals.res.bond * state.get().params.bondBurnPercent, 100ULL);
+        if (locals.burnShare > 0 && qpi.burn((sint64)locals.burnShare) >= 0)
         {
-            qpi.transfer(locals.res.seller, (sint64)(locals.res.bond - locals.keeperShare));
+            state.mut().totalBurned += (sint64)locals.burnShare;
+            state.mut().totalBondsBurned += (sint64)locals.burnShare;
+        }
+        else
+        {
+            locals.burnShare = 0;
+        }
+        if (locals.res.bond > locals.keeperShare + locals.burnShare)
+        {
+            qpi.transfer(locals.res.seller, (sint64)(locals.res.bond - locals.keeperShare - locals.burnShare));
         }
 
         locals.pairData.sellerAddr = locals.res.sellerAddr;
@@ -2326,6 +2610,8 @@ protected:
 
     struct ExpireReservation_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         Reservation res;
         CloseUnpaid_input closeIn;
         CloseUnpaid_output closeOut;
@@ -2334,10 +2620,10 @@ protected:
 
     PUBLIC_PROCEDURE_WITH_LOCALS(ExpireReservation)
     {
-        if (qpi.invocationReward() > 0)
-        {
-            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-        }
+        // anything sent beyond the action fee is returned (keepers normally send nothing)
+        locals.keepIn.who = qpi.invocator();
+        locals.keepIn.paid = qpi.invocationReward();
+        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
         if (!state.get().reservations.get(input.reservationId, locals.res))
         {
             output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -2460,7 +2746,10 @@ protected:
         locals.log.refId = input.reservationId;
         locals.log.actor = input.buyer;
 
-        locals.possible = input.assetName != 0 && qpi.queryFeeReserve(QSWAP_CONTRACT_INDEX) > 0;
+        // no room left to record an asset that is bought but can't be passed on: deliver QU instead, so nothing
+        // can ever be lost in the contract
+        locals.possible = input.assetName != 0 && qpi.queryFeeReserve(QSWAP_CONTRACT_INDEX) > 0
+            && state.get().stranded.population() < QPIPE_MAX_STRANDED;
         if (locals.possible)
         {
             CALL_OTHER_CONTRACT_FUNCTION_E(QSWAP, Fees, locals.feesIn, locals.feesOut, feesError);
@@ -2625,10 +2914,15 @@ protected:
             locals.keyData.chainId = locals.token.chainId;
             locals.keyData.paymentIndex = locals.res.paymentIndex;
             locals.paymentKey = qpi.K12(locals.keyData);
-            if (state.get().usedPayments.contains(locals.paymentKey)
-                || state.mut().usedPayments.set(locals.paymentKey, qpi.epoch()) == NULL_INDEX)
+            // A full table must never turn a valid payment into a buyer failure: the proof is already bound to
+            // this reservation alone by its authNonce, so the record is a second line of defence, not the first.
+            if (state.get().usedPayments.contains(locals.paymentKey))
             {
                 locals.match = false;
+            }
+            else
+            {
+                state.mut().usedPayments.set(locals.paymentKey, qpi.epoch());
             }
         }
 
@@ -2650,6 +2944,11 @@ protected:
         }
         state.mut().pendingFees += (sint64)locals.res.fee;
         state.mut().totalFees += (sint64)locals.res.fee;
+        if (locals.res.frontendFee > 0)
+        {
+            qpi.transfer(locals.res.frontend, (sint64)locals.res.frontendFee);
+            state.mut().totalFrontendFees += (sint64)locals.res.frontendFee;
+        }
         state.mut().totalTrades = state.get().totalTrades + 1;
         state.mut().totalVolumeQu = state.get().totalVolumeQu + locals.res.tradeQu;
         locals.tradeRec.price = locals.res.price;
@@ -2710,11 +3009,11 @@ protected:
             locals.log.actor = locals.res.buyer;
         }
         locals.log._type = QPIPE_LOG_SETTLED;
-        locals.log.amount = (sint64)(locals.res.quLocked - locals.res.fee);
+        locals.log.amount = (sint64)(locals.res.quLocked - locals.res.fee - locals.res.frontendFee);
         LOG_INFO(locals.log);
 
         locals.deliverIn.buyer = locals.res.buyer;
-        locals.deliverIn.amount = locals.res.quLocked - locals.res.fee;
+        locals.deliverIn.amount = locals.res.quLocked - locals.res.fee - locals.res.frontendFee;
         locals.deliverIn.assetIssuer = locals.res.swapAssetIssuer;
         locals.deliverIn.assetName = locals.res.swapAssetName;
         locals.deliverIn.minOut = locals.res.swapMinOut;
@@ -3141,6 +3440,8 @@ public:
     };
     struct ConfirmPayment_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         Reservation res;
         ResolvePayment_input resolveIn;
         ResolvePayment_output resolveOut;
@@ -3148,10 +3449,10 @@ public:
 
     PUBLIC_PROCEDURE_WITH_LOCALS(ConfirmPayment)
     {
-        if (qpi.invocationReward() > 0)
-        {
-            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-        }
+        // anything sent beyond the action fee is returned (keepers normally send nothing)
+        locals.keepIn.who = qpi.invocator();
+        locals.keepIn.paid = qpi.invocationReward();
+        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
         if (!state.get().reservations.get(input.reservationId, locals.res))
         {
             output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -3201,7 +3502,11 @@ public:
             && input.params.maxWindowTicks <= QPIPE_MAX_WINDOW_TICKS
             && input.params.candidateFee >= QPIPE_MIN_CANDIDATE_FEE && input.params.candidateFee <= QPIPE_MAX_CANDIDATE_FEE
             && input.params.maxPriceAgeTicks >= QPIPE_MIN_PRICE_AGE_TICKS && input.params.maxPriceAgeTicks <= QPIPE_MAX_PRICE_AGE_TICKS
-            && input.params.priceSource < QPIPE_PRICE_SOURCE_COUNT;
+            && input.params.priceSource < QPIPE_PRICE_SOURCE_COUNT
+            && input.params.actionFee <= QPIPE_MAX_ACTION_FEE
+            && input.params.reserveTarget <= QPIPE_MAX_RESERVE_TARGET
+            && input.params.bondBurnPercent >= QPIPE_MIN_BOND_BURN_PERCENT && input.params.bondBurnPercent <= QPIPE_MAX_BOND_BURN_PERCENT
+            && input.params.keeperPercent + input.params.bondBurnPercent <= 100;
     }
 
     // ------------------------------------------------------- market price
@@ -3211,6 +3516,8 @@ public:
     // paid from the fee pool when it can cover it. The query is fixed here, so callers can't redirect it.
     struct SubscribePriceFeed_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         OI::Price::OracleQuery query;
         sint64 fee;
         sint64 subscriptionId;
@@ -3221,10 +3528,10 @@ public:
     {
         if (state.get().priceSubscriptionId >= 0)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            // already subscribed: nothing to do; the action fee is kept
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.subscriptionId = state.get().priceSubscriptionId;
             output.returnCode = QPIPE_ERR_WRONG_STATE;
             return;
@@ -3379,6 +3686,8 @@ public:
     // never be edited, so shareholders vote on exactly this token.
     struct RegisterTokenCandidate_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         CheckAddress_input addrIn;
         CheckAddress_output addrOut;
         CheckAddress_input routerIn;
@@ -3486,10 +3795,9 @@ public:
         }
         if (locals.rc != QPIPE_OK)
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.returnCode = locals.rc;
             return;
         }
@@ -3593,6 +3901,15 @@ public:
             break;
         case QPIPE_GOV_PRICE_SOURCE:
             locals.check.params.priceSource = locals.v;
+            break;
+        case QPIPE_GOV_ACTION_FEE:
+            locals.check.params.actionFee = locals.v;
+            break;
+        case QPIPE_GOV_RESERVE_TARGET:
+            locals.check.params.reserveTarget = locals.v;
+            break;
+        case QPIPE_GOV_BOND_BURN_PERCENT:
+            locals.check.params.bondBurnPercent = locals.v;
             break;
         default:
             locals.isParam = false;
@@ -3805,12 +4122,19 @@ protected:
         output.totalFees = state.get().totalFees;
         output.totalBurned = state.get().totalBurned;
         output.totalDividends = state.get().totalDividends;
+        output.feeReserve = qpi.queryFeeReserve(SELF_INDEX);
+        output.totalActionFees = state.get().totalActionFees;
+        output.totalFrontendFees = state.get().totalFrontendFees;
+        output.totalBondsBurned = state.get().totalBondsBurned;
+        output.totalEvicted = state.get().totalEvicted;
     }
 
     // Retry passing on an asset QSwap bought for a buyer (only if the first attempt failed). Anyone can
     // call it and pays QSwap's transfer fee; unspent QU is returned to the caller.
     struct RetryPipeDelivery_locals
     {
+        KeepActionFee_input keepIn;
+        KeepActionFee_output keepOut;
         QSWAP::TransferShareOwnershipAndPossession_input moveIn;
         QSWAP::TransferShareOwnershipAndPossession_output moveOut;
         SelfBalance_input balIn;
@@ -3826,10 +4150,9 @@ protected:
         output.delivered = 0;
         if (!state.get().stranded.get(input.strandedId, locals.stranded))
         {
-            if (qpi.invocationReward() > 0)
-            {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            }
+            locals.keepIn.who = qpi.invocator();
+            locals.keepIn.paid = qpi.invocationReward();
+            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
             output.returnCode = QPIPE_ERR_NOT_FOUND;
             return;
         }
@@ -4039,6 +4362,9 @@ protected:
         state.mut().params.candidateFee = QPIPE_DEFAULT_CANDIDATE_FEE;
         state.mut().params.maxPriceAgeTicks = 1200;
         state.mut().params.priceSource = QPIPE_PRICE_SOURCE_MEXC;
+        state.mut().params.actionFee = QPIPE_DEFAULT_ACTION_FEE;
+        state.mut().params.reserveTarget = QPIPE_DEFAULT_RESERVE_TARGET;
+        state.mut().params.bondBurnPercent = QPIPE_DEFAULT_BOND_BURN_PERCENT;
         state.mut().proposalFee = QPIPE_DEFAULT_PROPOSAL_FEE;
         state.mut().priceSubscriptionId = -1;
 
@@ -4127,6 +4453,8 @@ protected:
         sint64 burnAmount;
         sint64 perShare;
         sint64 idx;
+        sint64 reserve;
+        sint64 shortfall;
     };
 
     END_EPOCH_WITH_LOCALS()
@@ -4135,6 +4463,20 @@ protected:
         if (state.get().pendingFees > 0)
         {
             locals.burnAmount = (sint64)div((uint64)state.get().pendingFees * state.get().params.burnPercent, 100ULL);
+            // below the reserve target, burn whatever is needed to reach it (up to all pending fees) first
+            locals.reserve = qpi.queryFeeReserve(SELF_INDEX);
+            if (locals.reserve < (sint64)state.get().params.reserveTarget)
+            {
+                locals.shortfall = (sint64)state.get().params.reserveTarget - locals.reserve;
+                if (locals.shortfall > state.get().pendingFees)
+                {
+                    locals.shortfall = state.get().pendingFees;
+                }
+                if (locals.shortfall > locals.burnAmount)
+                {
+                    locals.burnAmount = locals.shortfall;
+                }
+            }
             if (locals.burnAmount > 0 && qpi.burn(locals.burnAmount) >= 0)
             {
                 state.mut().pendingFees -= locals.burnAmount;
@@ -4148,8 +4490,8 @@ protected:
             }
         }
 
-        // prune old used-payment records once the set is three quarters full
-        if (state.get().usedPayments.population() > div(QPIPE_MAX_USED_PAYMENTS * 3ULL, 4ULL))
+        // prune old used-payment records once the set is half full
+        if (state.get().usedPayments.population() > div(QPIPE_MAX_USED_PAYMENTS, 2ULL))
         {
             locals.idx = state.get().usedPayments.nextElementIndex(NULL_INDEX);
             while (locals.idx != NULL_INDEX)

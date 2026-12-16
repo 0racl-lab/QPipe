@@ -37,10 +37,10 @@ index 31880f5..462990e 100644
      REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(TESTEXA);
 diff --git a/src/contracts/QPipe.h b/src/contracts/QPipe.h
 new file mode 100644
-index 0000000..71a4939
+index 0000000..e116fe1
 --- /dev/null
 +++ b/src/contracts/QPipe.h
-@@ -0,0 +1,4167 @@
+@@ -0,0 +1,4511 @@
 +using namespace QPI;
 +
 +// ============================================================================
@@ -140,7 +140,7 @@ index 0000000..71a4939
 +constexpr uint64 QPIPE_MAX_REQUESTS = 4096;
 +constexpr uint64 QPIPE_MAX_RESERVATIONS = 8192;
 +constexpr uint64 QPIPE_MAX_TOKENS = 16;
-+constexpr uint64 QPIPE_MAX_USED_PAYMENTS = 262144;
++constexpr uint64 QPIPE_MAX_USED_PAYMENTS = 32768;    // defence in depth: each proof is already bound to one reservation
 +constexpr uint64 QPIPE_LIST_PAGE = 8;
 +
 +// Compile-time bounds no vote can exceed
@@ -153,7 +153,7 @@ index 0000000..71a4939
 +constexpr uint64 QPIPE_MIN_FILL_QU = 1000000ULL;
 +constexpr uint64 QPIPE_MIN_PAYMENT_MICRO = 100000ULL;      // 0.10 USDT minimum per trade
 +constexpr uint64 QPIPE_TAG_MODULUS = 9999ULL;              // tag adds 0.000001 .. 0.009999 USDT
-+constexpr uint64 QPIPE_USED_PAYMENT_KEEP_EPOCHS = 52;
++constexpr uint64 QPIPE_USED_PAYMENT_KEEP_EPOCHS = 4;
 +constexpr uint32 QPIPE_ORACLE_TIMEOUT_MS = 60000;
 +constexpr uint64 QPIPE_PAYMENT_REF_SIZE = 64;
 +constexpr uint64 QPIPE_MAX_LOG_INDEX = 1000000ULL;         // EVM: a receipt never has this many logs; keeps index + 1 in range
@@ -162,6 +162,14 @@ index 0000000..71a4939
 +constexpr uint64 QPIPE_MAX_BUYER_FAILURES_CAP = 20;
 +constexpr uint64 QPIPE_MIN_WINDOW_TICKS = 60;
 +constexpr uint64 QPIPE_MAX_WINDOW_TICKS = 86400;
++constexpr uint64 QPIPE_MAX_FRONTEND_FEE_BPS = 50;           // 0.5%, fixed: no vote can raise it
++constexpr uint64 QPIPE_DEFAULT_ACTION_FEE = 100;
++constexpr uint64 QPIPE_MAX_ACTION_FEE = 1000000;
++constexpr uint64 QPIPE_DEFAULT_RESERVE_TARGET = 1000000000ULL;   // 1B QU
++constexpr uint64 QPIPE_MAX_RESERVE_TARGET = 10000000000000ULL;
++constexpr uint64 QPIPE_DEFAULT_BOND_BURN_PERCENT = 25;
++constexpr uint64 QPIPE_MIN_BOND_BURN_PERCENT = 10;          // self-dealing must always cost something
++constexpr uint64 QPIPE_MAX_BOND_BURN_PERCENT = 50;
 +
 +// Market price (Price oracle subscription, QUBIC/USDT)
 +constexpr uint8 QPIPE_PRICE_FIXED = 0;
@@ -233,7 +241,10 @@ index 0000000..71a4939
 +constexpr uint64 QPIPE_GOV_CANDIDATE_FEE = 15;
 +constexpr uint64 QPIPE_GOV_MAX_PRICE_AGE_TICKS = 16;
 +constexpr uint64 QPIPE_GOV_PRICE_SOURCE = 17;              // value = QPIPE_PRICE_SOURCE_*; used from the next subscription
-+constexpr uint64 QPIPE_GOV_VARIABLE_COUNT = 18;
++constexpr uint64 QPIPE_GOV_ACTION_FEE = 18;
++constexpr uint64 QPIPE_GOV_RESERVE_TARGET = 19;
++constexpr uint64 QPIPE_GOV_BOND_BURN_PERCENT = 20;
++constexpr uint64 QPIPE_GOV_VARIABLE_COUNT = 21;
 +
 +// Payment rails (0 is never valid, so zeroed records match no rail)
 +constexpr uint8 QPIPE_RAIL_EVM_LOG = 1;
@@ -295,6 +306,8 @@ index 0000000..71a4939
 +constexpr uint32 QPIPE_LOG_PIPE_FALLBACK = 15;          // swap not possible: amount = QU delivered instead
 +constexpr uint32 QPIPE_LOG_PIPE_STRANDED = 16;          // bought but not yet passed on: refId = stranded id
 +constexpr uint32 QPIPE_LOG_SELLER_CONFIRMED = 17;       // the seller confirmed the payment; settled without an oracle proof
++constexpr uint32 QPIPE_LOG_OFFER_EVICTED = 18;          // table full: this idle offer was the smallest, its QU returned
++constexpr uint32 QPIPE_LOG_REQUEST_EVICTED = 19;        // table full: this idle request had the smallest bond, returned
 +
 +// ERC-20 Transfer(address,address,uint256) topic, as four big-endian 64-bit words
 +constexpr uint64 QPIPE_TRANSFER_TOPIC_0 = 0xddf252ad1be2c89bULL;
@@ -369,6 +382,9 @@ index 0000000..71a4939
 +        uint64 candidateFee;        // QU burned per token candidate
 +        uint64 maxPriceAgeTicks;    // market price older than this can't be used
 +        uint64 priceSource;         // QPIPE_PRICE_SOURCE_*
++        uint64 actionFee;           // QU burned per refused call, cancel and proof
++        uint64 reserveTarget;       // while the execution fee reserve is below this, END_EPOCH burns more
++        uint64 bondBurnPercent;     // share of a forfeited bond burned, so self-dealing costs QU
 +    };
 +
 +    struct Offer
@@ -447,6 +463,8 @@ index 0000000..71a4939
 +        uint64 swapAssetName;
 +        sint64 swapMinOut;          // minimum asset units, else QU is delivered
 +        uint64 price;               // micro-units per 1M QU this trade was made at
++        id frontend;                // the frontend that brought the taker (NULL_ID = none)
++        uint64 frontendFee;         // QU paid to it on settlement only, out of quLocked
 +    };
 +
 +    struct PricePoint
@@ -531,6 +549,10 @@ index 0000000..71a4939
 +        uint32 lastHistoryTick;
 +        Array<TradeRecord, QPIPE_TRADE_HISTORY> tradeHistory;   // ring, as above
 +        uint64 tradeHistoryCount;
++        sint64 totalActionFees;     // action fees burned (also in totalBurned)
++        sint64 totalFrontendFees;   // paid to frontends
++        sint64 totalBondsBurned;    // forfeited-bond shares burned (also in totalBurned)
++        uint64 totalEvicted;        // offers and requests replaced by larger ones while the table was full
 +    };
 +
 +    // ------------------------------------------------------------------ I/O
@@ -573,6 +595,8 @@ index 0000000..71a4939
 +        id swapAssetIssuer;         // optional pipe target: deliver as this QSwap asset
 +        uint64 swapAssetName;       // 0 = deliver QU
 +        sint64 swapMinOut;          // minimum asset units the buyer accepts
++        id frontend;                // optional: the frontend paid on settlement
++        uint64 frontendFeeBps;      // its fee, at most QPIPE_MAX_FRONTEND_FEE_BPS; out of the QU the buyer gets
 +    };
 +    struct Reserve_output
 +    {
@@ -623,6 +647,8 @@ index 0000000..71a4939
 +        uint64 requestId;
 +        uint64 quAmount;
 +        uint8 tokenIndex;
++        id frontend;                // optional: the frontend paid on settlement
++        uint64 frontendFeeBps;      // its fee, at most QPIPE_MAX_FRONTEND_FEE_BPS; paid by the seller on top
 +    };
 +    struct FillBuyRequest_output
 +    {
@@ -818,6 +844,11 @@ index 0000000..71a4939
 +        sint64 totalFees;
 +        sint64 totalBurned;
 +        sint64 totalDividends;
++        sint64 feeReserve;          // this contract's execution fee reserve now
++        sint64 totalActionFees;
++        sint64 totalFrontendFees;
++        sint64 totalBondsBurned;
++        uint64 totalEvicted;
 +    };
 +
 +    struct IsPaymentUsed_input
@@ -1290,10 +1321,194 @@ index 0000000..71a4939
 +        }
 +    }
 +
++    // Keep the action fee from a refused (or fee-only) call: burn min(paid, actionFee) into the execution fee
++    // reserve and return the rest. Refusals and cancels then cost a little QU, so nobody can drain the reserve
++    // with free calls. Oracle-side refusals never come here: those are refunded in full.
++    struct KeepActionFee_input
++    {
++        id who;
++        sint64 paid;
++    };
++    struct KeepActionFee_output
++    {
++        sint64 kept;
++    };
++    PRIVATE_PROCEDURE(KeepActionFee)
++    {
++        output.kept = 0;
++        if (input.paid <= 0)
++        {
++            return;
++        }
++        output.kept = (sint64)state.get().params.actionFee;
++        if (output.kept > input.paid)
++        {
++            output.kept = input.paid;
++        }
++        if (output.kept > 0 && qpi.burn(output.kept) >= 0)
++        {
++            state.mut().totalBurned += output.kept;
++            state.mut().totalActionFees += output.kept;
++        }
++        else
++        {
++            output.kept = 0;
++        }
++        if (input.paid > output.kept)
++        {
++            qpi.transfer(input.who, input.paid - output.kept);
++        }
++    }
++
++    // Pay `amount` QU to `who`, burning up to `owed` of it first (the part of the action fee not paid up front).
++    struct PayLessOwedFee_input
++    {
++        id who;
++        sint64 amount;
++        sint64 owed;
++    };
++    struct PayLessOwedFee_output
++    {
++        sint64 burned;
++    };
++    PRIVATE_PROCEDURE(PayLessOwedFee)
++    {
++        output.burned = input.owed;
++        if (output.burned > input.amount)
++        {
++            output.burned = input.amount;
++        }
++        if (output.burned > 0 && qpi.burn(output.burned) >= 0)
++        {
++            state.mut().totalBurned += output.burned;
++            state.mut().totalActionFees += output.burned;
++        }
++        else
++        {
++            output.burned = 0;
++        }
++        if (input.amount > output.burned)
++        {
++            qpi.transfer(input.who, input.amount - output.burned);
++        }
++    }
++
++    // A full offer table can't be held hostage by many small offers: a new offer larger than the smallest idle
++    // one (nothing reserved) replaces it, and that seller gets all their QU back. Same for requests, by bond.
++    struct EvictSmallestOffer_input
++    {
++        uint64 newAmount;
++    };
++    struct EvictSmallestOffer_output
++    {
++        bit evicted;
++    };
++    struct EvictSmallestOffer_locals
++    {
++        sint64 idx;
++        sint64 best;
++        uint64 bestAmount;
++        Offer offer;
++        QPIPELogger log;
++    };
++    PRIVATE_PROCEDURE_WITH_LOCALS(EvictSmallestOffer)
++    {
++        output.evicted = false;
++        locals.best = NULL_INDEX;
++        locals.bestAmount = input.newAmount;
++        locals.idx = state.get().offers.nextElementIndex(NULL_INDEX);
++        while (locals.idx != NULL_INDEX)
++        {
++            locals.offer = state.get().offers.value(locals.idx);
++            if (locals.offer.quReserved == 0 && locals.offer.quAvailable < locals.bestAmount)
++            {
++                locals.best = locals.idx;
++                locals.bestAmount = locals.offer.quAvailable;
++            }
++            locals.idx = state.get().offers.nextElementIndex(locals.idx);
++        }
++        if (locals.best == NULL_INDEX)
++        {
++            return;
++        }
++        locals.offer = state.get().offers.value(locals.best);
++        locals.log._contractIndex = SELF_INDEX;
++        locals.log._type = QPIPE_LOG_OFFER_EVICTED;
++        locals.log.refId = state.get().offers.key(locals.best);
++        locals.log.actor = locals.offer.seller;
++        locals.log.amount = (sint64)locals.offer.quAvailable;
++        state.mut().offers.removeByIndex(locals.best);
++        state.mut().offers.cleanupIfNeeded();
++        state.mut().totalEvicted = state.get().totalEvicted + 1;
++        if (locals.offer.quAvailable > 0)
++        {
++            qpi.transfer(locals.offer.seller, (sint64)locals.offer.quAvailable);
++        }
++        LOG_INFO(locals.log);
++        output.evicted = true;
++    }
++
++    struct EvictSmallestRequest_input
++    {
++        uint64 newBond;
++    };
++    struct EvictSmallestRequest_output
++    {
++        bit evicted;
++    };
++    struct EvictSmallestRequest_locals
++    {
++        sint64 idx;
++        sint64 best;
++        uint64 bestBond;
++        BuyRequest req;
++        QPIPELogger log;
++    };
++    PRIVATE_PROCEDURE_WITH_LOCALS(EvictSmallestRequest)
++    {
++        output.evicted = false;
++        locals.best = NULL_INDEX;
++        locals.bestBond = input.newBond;
++        locals.idx = state.get().requests.nextElementIndex(NULL_INDEX);
++        while (locals.idx != NULL_INDEX)
++        {
++            locals.req = state.get().requests.value(locals.idx);
++            if (locals.req.activeFills == 0 && locals.req.bondRemaining < locals.bestBond)
++            {
++                locals.best = locals.idx;
++                locals.bestBond = locals.req.bondRemaining;
++            }
++            locals.idx = state.get().requests.nextElementIndex(locals.idx);
++        }
++        if (locals.best == NULL_INDEX)
++        {
++            return;
++        }
++        locals.req = state.get().requests.value(locals.best);
++        locals.log._contractIndex = SELF_INDEX;
++        locals.log._type = QPIPE_LOG_REQUEST_EVICTED;
++        locals.log.refId = state.get().requests.key(locals.best);
++        locals.log.actor = locals.req.buyer;
++        locals.log.amount = (sint64)locals.req.bondRemaining;
++        state.mut().requests.removeByIndex(locals.best);
++        state.mut().requests.cleanupIfNeeded();
++        state.mut().totalEvicted = state.get().totalEvicted + 1;
++        if (locals.req.bondRemaining > 0)
++        {
++            qpi.transfer(locals.req.buyer, (sint64)locals.req.bondRemaining);
++        }
++        LOG_INFO(locals.log);
++        output.evicted = true;
++    }
++
 +    // ---------------------------------------------------------- procedures
 +
 +    struct CreateOffer_locals
 +    {
++        EvictSmallestOffer_input evictIn;
++        EvictSmallestOffer_output evictOut;
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        CheckAddress_input addrIn;
 +        CheckTokenMask_input maskIn;
 +        CheckTokenMask_output maskOut;
@@ -1354,14 +1569,18 @@ index 0000000..71a4939
 +        }
 +        if (locals.rc == QPIPE_OK && state.get().offers.population() >= QPIPE_MAX_OFFERS)
 +        {
-+            locals.rc = QPIPE_ERR_CAPACITY;
++            locals.evictIn.newAmount = (uint64)qpi.invocationReward();
++            CALL(EvictSmallestOffer, locals.evictIn, locals.evictOut);
++            if (!locals.evictOut.evicted)
++            {
++                locals.rc = QPIPE_ERR_CAPACITY;
++            }
 +        }
 +        if (locals.rc != QPIPE_OK)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.returnCode = locals.rc;
 +            return;
 +        }
@@ -1403,16 +1622,22 @@ index 0000000..71a4939
 +
 +    struct CancelOffer_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
++        PayLessOwedFee_input owedIn;
++        PayLessOwedFee_output owedOut;
 +        Offer offer;
 +        QPIPELogger log;
 +    };
 +
 +    PUBLIC_PROCEDURE_WITH_LOCALS(CancelOffer)
 +    {
-+        if (qpi.invocationReward() > 0)
-+        {
-+            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+        }
++        // the action fee is kept even when the cancel is refused; anything above it is returned. A cancel sent
++        // with less pays the rest out of the QU it gets back.
++        locals.keepIn.who = qpi.invocator();
++        locals.keepIn.paid = qpi.invocationReward();
++        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
++        locals.owedIn.owed = (sint64)state.get().params.actionFee - locals.keepOut.kept;
 +        if (!state.get().offers.get(input.offerId, locals.offer))
 +        {
 +            output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -1425,7 +1650,9 @@ index 0000000..71a4939
 +        }
 +        if (locals.offer.quAvailable > 0)
 +        {
-+            qpi.transfer(locals.offer.seller, (sint64)locals.offer.quAvailable);
++            locals.owedIn.who = locals.offer.seller;
++            locals.owedIn.amount = (sint64)locals.offer.quAvailable;
++            CALL(PayLessOwedFee, locals.owedIn, locals.owedOut);
 +        }
 +        locals.log._contractIndex = SELF_INDEX;
 +        locals.log._type = QPIPE_LOG_OFFER_CANCELLED;
@@ -1450,6 +1677,8 @@ index 0000000..71a4939
 +
 +    struct Reserve_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        CheckAddress_input addrIn;
 +        CheckAddress_output addrOut;
 +        CheckToken_input tokIn;
@@ -1538,6 +1767,12 @@ index 0000000..71a4939
 +                locals.rc = QPIPE_ERR_ADDRESS;
 +            }
 +        }
++        // a frontend fee is capped by the contract and needs someone to pay it to
++        if (locals.rc == QPIPE_OK && (input.frontendFeeBps > QPIPE_MAX_FRONTEND_FEE_BPS
++            || (input.frontendFeeBps > 0 && input.frontend == NULL_ID)))
++        {
++            locals.rc = QPIPE_ERR_INVALID_INPUT;
++        }
 +        if (locals.rc == QPIPE_OK)
 +        {
 +            locals.pairData.sellerAddr = locals.offer.sellerAddr;
@@ -1553,7 +1788,8 @@ index 0000000..71a4939
 +            locals.pipeIn.assetIssuer = input.swapAssetIssuer;
 +            locals.pipeIn.assetName = input.swapAssetName;
 +            locals.pipeIn.minOut = input.swapMinOut;
-+            locals.pipeIn.deliveredQu = input.quAmount - div(input.quAmount * state.get().params.takerFeeBps, 10000ULL);
++            locals.pipeIn.deliveredQu = input.quAmount - div(input.quAmount * state.get().params.takerFeeBps, 10000ULL)
++                - div(input.quAmount * input.frontendFeeBps, 10000ULL);
 +            locals.pipeIn.checkQuote = true;
 +            CALL(CheckSwapTarget, locals.pipeIn, locals.pipeOut);
 +            locals.rc = locals.pipeOut.returnCode;
@@ -1573,10 +1809,9 @@ index 0000000..71a4939
 +        }
 +        if (locals.rc != QPIPE_OK)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.returnCode = locals.rc;
 +            return;
 +        }
@@ -1593,6 +1828,8 @@ index 0000000..71a4939
 +        locals.res.tradeQu = input.quAmount;
 +        locals.res.quLocked = input.quAmount;
 +        locals.res.fee = div(input.quAmount * state.get().params.takerFeeBps, 10000ULL);
++        locals.res.frontend = input.frontend;
++        locals.res.frontendFee = div(input.quAmount * input.frontendFeeBps, 10000ULL);
 +        locals.res.bond = locals.bond;
 +        locals.res.requiredMicro = requiredMicroFor(input.quAmount, locals.priceOut.price, locals.resId);
 +        locals.res.price = locals.priceOut.price;
@@ -1643,6 +1880,10 @@ index 0000000..71a4939
 +
 +    struct CreateBuyRequest_locals
 +    {
++        EvictSmallestRequest_input evictIn;
++        EvictSmallestRequest_output evictOut;
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        CheckAddress_input addrIn;
 +        CheckTokenMask_input maskIn;
 +        CheckTokenMask_output maskOut;
@@ -1725,14 +1966,18 @@ index 0000000..71a4939
 +        }
 +        if (locals.rc == QPIPE_OK && state.get().requests.population() >= QPIPE_MAX_REQUESTS)
 +        {
-+            locals.rc = QPIPE_ERR_CAPACITY;
++            locals.evictIn.newBond = locals.bond;
++            CALL(EvictSmallestRequest, locals.evictIn, locals.evictOut);
++            if (!locals.evictOut.evicted)
++            {
++                locals.rc = QPIPE_ERR_CAPACITY;
++            }
 +        }
 +        if (locals.rc != QPIPE_OK)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.returnCode = locals.rc;
 +            return;
 +        }
@@ -1782,16 +2027,22 @@ index 0000000..71a4939
 +
 +    struct CancelBuyRequest_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
++        PayLessOwedFee_input owedIn;
++        PayLessOwedFee_output owedOut;
 +        BuyRequest req;
 +        QPIPELogger log;
 +    };
 +
 +    PUBLIC_PROCEDURE_WITH_LOCALS(CancelBuyRequest)
 +    {
-+        if (qpi.invocationReward() > 0)
-+        {
-+            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+        }
++        // the action fee is kept even when the cancel is refused; anything above it is returned. A cancel sent
++        // with less pays the rest out of the QU it gets back.
++        locals.keepIn.who = qpi.invocator();
++        locals.keepIn.paid = qpi.invocationReward();
++        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
++        locals.owedIn.owed = (sint64)state.get().params.actionFee - locals.keepOut.kept;
 +        if (!state.get().requests.get(input.requestId, locals.req))
 +        {
 +            output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -1804,7 +2055,9 @@ index 0000000..71a4939
 +        }
 +        if (locals.req.bondRemaining > 0)
 +        {
-+            qpi.transfer(locals.req.buyer, (sint64)locals.req.bondRemaining);
++            locals.owedIn.who = locals.req.buyer;
++            locals.owedIn.amount = (sint64)locals.req.bondRemaining;
++            CALL(PayLessOwedFee, locals.owedIn, locals.owedOut);
 +        }
 +        locals.log._contractIndex = SELF_INDEX;
 +        locals.log._type = QPIPE_LOG_REQUEST_CANCELLED;
@@ -1830,6 +2083,9 @@ index 0000000..71a4939
 +
 +    struct FillBuyRequest_locals
 +    {
++        uint64 frontendFee;
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        CheckAddress_input addrIn;
 +        CheckAddress_output addrOut;
 +        CheckToken_input tokIn;
@@ -1920,6 +2176,11 @@ index 0000000..71a4939
 +                locals.rc = QPIPE_ERR_ADDRESS;
 +            }
 +        }
++        if (locals.rc == QPIPE_OK && (input.frontendFeeBps > QPIPE_MAX_FRONTEND_FEE_BPS
++            || (input.frontendFeeBps > 0 && input.frontend == NULL_ID)))
++        {
++            locals.rc = QPIPE_ERR_INVALID_INPUT;
++        }
 +        if (locals.rc == QPIPE_OK)
 +        {
 +            locals.pairData.sellerAddr = input.sellerAddr;
@@ -1931,7 +2192,8 @@ index 0000000..71a4939
 +            }
 +        }
 +        locals.fee = div(input.quAmount * state.get().params.takerFeeBps, 10000ULL);
-+        if (locals.rc == QPIPE_OK && qpi.invocationReward() < (sint64)(input.quAmount + locals.fee))
++        locals.frontendFee = div(input.quAmount * input.frontendFeeBps, 10000ULL);
++        if (locals.rc == QPIPE_OK && qpi.invocationReward() < (sint64)(input.quAmount + locals.fee + locals.frontendFee))
 +        {
 +            locals.rc = QPIPE_ERR_FEE;
 +        }
@@ -1960,10 +2222,9 @@ index 0000000..71a4939
 +        }
 +        if (locals.rc != QPIPE_OK)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.returnCode = locals.rc;
 +            return;
 +        }
@@ -1992,8 +2253,10 @@ index 0000000..71a4939
 +        locals.res.sourceId = input.requestId;
 +        locals.res.sourceType = QPIPE_SRC_REQUEST;
 +        locals.res.tradeQu = input.quAmount;
-+        locals.res.quLocked = input.quAmount + locals.fee;   // the taker (seller) pays the fee on top
++        locals.res.quLocked = input.quAmount + locals.fee + locals.frontendFee;   // the taker (seller) pays the fees on top
 +        locals.res.fee = locals.fee;
++        locals.res.frontend = input.frontend;
++        locals.res.frontendFee = locals.frontendFee;
 +        locals.res.bond = locals.bondShare;
 +        locals.res.requiredMicro = requiredMicroFor(input.quAmount, locals.priceOut.price, locals.resId);
 +        locals.res.price = locals.priceOut.price;
@@ -2025,9 +2288,9 @@ index 0000000..71a4939
 +        locals.req.activeFills = locals.req.activeFills + 1;
 +        state.mut().requests.set(input.requestId, locals.req);
 +
-+        if (qpi.invocationReward() > (sint64)(input.quAmount + locals.fee))
++        if (qpi.invocationReward() > (sint64)(input.quAmount + locals.fee + locals.frontendFee))
 +        {
-+            qpi.transfer(qpi.invocator(), qpi.invocationReward() - (sint64)(input.quAmount + locals.fee));
++            qpi.transfer(qpi.invocator(), qpi.invocationReward() - (sint64)(input.quAmount + locals.fee + locals.frontendFee));
 +        }
 +        locals.log._contractIndex = SELF_INDEX;
 +        locals.log._type = QPIPE_LOG_RESERVED;
@@ -2044,6 +2307,8 @@ index 0000000..71a4939
 +
 +    struct SubmitPayment_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        Reservation res;
 +        Token token;
 +        OI::EvmLogRead::OracleQuery evmQuery;
@@ -2151,7 +2416,7 @@ index 0000000..71a4939
 +                locals.rc = QPIPE_ERR_TOKEN;
 +            }
 +        }
-+        if (locals.rc == QPIPE_OK && qpi.invocationReward() < locals.oracleFee)
++        if (locals.rc == QPIPE_OK && qpi.invocationReward() < locals.oracleFee + (sint64)state.get().params.actionFee)
 +        {
 +            locals.rc = QPIPE_ERR_FEE;
 +        }
@@ -2169,10 +2434,9 @@ index 0000000..71a4939
 +        }
 +        if (locals.rc != QPIPE_OK)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.queryId = NULL_INDEX;
 +            output.authQueryId = NULL_INDEX;
 +            output.returnCode = locals.rc;
@@ -2215,6 +2479,12 @@ index 0000000..71a4939
 +            output.returnCode = QPIPE_ERR_ORACLE;
 +            return;
 +        }
++        // queries sent: the action fee is burned like on every proof
++        if (state.get().params.actionFee > 0 && qpi.burn((sint64)state.get().params.actionFee) >= 0)
++        {
++            state.mut().totalBurned += (sint64)state.get().params.actionFee;
++            state.mut().totalActionFees += (sint64)state.get().params.actionFee;
++        }
 +
 +        if (locals.res.proofInTime == 0)
 +        {
@@ -2237,16 +2507,17 @@ index 0000000..71a4939
 +        {
 +            // the second query could not be sent: resolve as an oracle-side failure when the first answers
 +            locals.res.transferVerdict = QPIPE_VERDICT_ORACLE_FAIL;
-+            if (qpi.invocationReward() > OI::EvmLogRead::getQueryFee(locals.authQuery))
++            if (qpi.invocationReward() > OI::EvmLogRead::getQueryFee(locals.authQuery) + (sint64)state.get().params.actionFee)
 +            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward() - OI::EvmLogRead::getQueryFee(locals.authQuery));
++                qpi.transfer(qpi.invocator(), qpi.invocationReward() - OI::EvmLogRead::getQueryFee(locals.authQuery)
++                    - (sint64)state.get().params.actionFee);
 +            }
 +        }
 +        state.mut().reservations.set(input.reservationId, locals.res);
 +
-+        if (locals.queryId >= 0 && qpi.invocationReward() > locals.oracleFee)
++        if (locals.queryId >= 0 && qpi.invocationReward() > locals.oracleFee + (sint64)state.get().params.actionFee)
 +        {
-+            qpi.transfer(qpi.invocator(), qpi.invocationReward() - locals.oracleFee);
++            qpi.transfer(qpi.invocator(), qpi.invocationReward() - locals.oracleFee - (sint64)state.get().params.actionFee);
 +        }
 +        locals.log._contractIndex = SELF_INDEX;
 +        locals.log._type = QPIPE_LOG_PROOF_SUBMITTED;
@@ -2276,6 +2547,7 @@ index 0000000..71a4939
 +        BuyRequest req;
 +        PairKeyData pairData;
 +        uint64 keeperShare;
++        uint64 burnShare;
 +        QPIPELogger log;
 +    };
 +
@@ -2346,9 +2618,21 @@ index 0000000..71a4939
 +        {
 +            qpi.transfer(input.keeper, (sint64)locals.keeperShare);
 +        }
-+        if (locals.res.bond > locals.keeperShare)
++        // part of the bond is burned, so reserving your own offer (or filling your own request) to occupy
++        // reservation slots costs QU even when you are also the seller collecting the rest
++        locals.burnShare = div(locals.res.bond * state.get().params.bondBurnPercent, 100ULL);
++        if (locals.burnShare > 0 && qpi.burn((sint64)locals.burnShare) >= 0)
 +        {
-+            qpi.transfer(locals.res.seller, (sint64)(locals.res.bond - locals.keeperShare));
++            state.mut().totalBurned += (sint64)locals.burnShare;
++            state.mut().totalBondsBurned += (sint64)locals.burnShare;
++        }
++        else
++        {
++            locals.burnShare = 0;
++        }
++        if (locals.res.bond > locals.keeperShare + locals.burnShare)
++        {
++            qpi.transfer(locals.res.seller, (sint64)(locals.res.bond - locals.keeperShare - locals.burnShare));
 +        }
 +
 +        locals.pairData.sellerAddr = locals.res.sellerAddr;
@@ -2369,6 +2653,8 @@ index 0000000..71a4939
 +
 +    struct ExpireReservation_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        Reservation res;
 +        CloseUnpaid_input closeIn;
 +        CloseUnpaid_output closeOut;
@@ -2377,10 +2663,10 @@ index 0000000..71a4939
 +
 +    PUBLIC_PROCEDURE_WITH_LOCALS(ExpireReservation)
 +    {
-+        if (qpi.invocationReward() > 0)
-+        {
-+            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+        }
++        // anything sent beyond the action fee is returned (keepers normally send nothing)
++        locals.keepIn.who = qpi.invocator();
++        locals.keepIn.paid = qpi.invocationReward();
++        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +        if (!state.get().reservations.get(input.reservationId, locals.res))
 +        {
 +            output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -2503,7 +2789,10 @@ index 0000000..71a4939
 +        locals.log.refId = input.reservationId;
 +        locals.log.actor = input.buyer;
 +
-+        locals.possible = input.assetName != 0 && qpi.queryFeeReserve(QSWAP_CONTRACT_INDEX) > 0;
++        // no room left to record an asset that is bought but can't be passed on: deliver QU instead, so nothing
++        // can ever be lost in the contract
++        locals.possible = input.assetName != 0 && qpi.queryFeeReserve(QSWAP_CONTRACT_INDEX) > 0
++            && state.get().stranded.population() < QPIPE_MAX_STRANDED;
 +        if (locals.possible)
 +        {
 +            CALL_OTHER_CONTRACT_FUNCTION_E(QSWAP, Fees, locals.feesIn, locals.feesOut, feesError);
@@ -2668,10 +2957,15 @@ index 0000000..71a4939
 +            locals.keyData.chainId = locals.token.chainId;
 +            locals.keyData.paymentIndex = locals.res.paymentIndex;
 +            locals.paymentKey = qpi.K12(locals.keyData);
-+            if (state.get().usedPayments.contains(locals.paymentKey)
-+                || state.mut().usedPayments.set(locals.paymentKey, qpi.epoch()) == NULL_INDEX)
++            // A full table must never turn a valid payment into a buyer failure: the proof is already bound to
++            // this reservation alone by its authNonce, so the record is a second line of defence, not the first.
++            if (state.get().usedPayments.contains(locals.paymentKey))
 +            {
 +                locals.match = false;
++            }
++            else
++            {
++                state.mut().usedPayments.set(locals.paymentKey, qpi.epoch());
 +            }
 +        }
 +
@@ -2693,6 +2987,11 @@ index 0000000..71a4939
 +        }
 +        state.mut().pendingFees += (sint64)locals.res.fee;
 +        state.mut().totalFees += (sint64)locals.res.fee;
++        if (locals.res.frontendFee > 0)
++        {
++            qpi.transfer(locals.res.frontend, (sint64)locals.res.frontendFee);
++            state.mut().totalFrontendFees += (sint64)locals.res.frontendFee;
++        }
 +        state.mut().totalTrades = state.get().totalTrades + 1;
 +        state.mut().totalVolumeQu = state.get().totalVolumeQu + locals.res.tradeQu;
 +        locals.tradeRec.price = locals.res.price;
@@ -2753,11 +3052,11 @@ index 0000000..71a4939
 +            locals.log.actor = locals.res.buyer;
 +        }
 +        locals.log._type = QPIPE_LOG_SETTLED;
-+        locals.log.amount = (sint64)(locals.res.quLocked - locals.res.fee);
++        locals.log.amount = (sint64)(locals.res.quLocked - locals.res.fee - locals.res.frontendFee);
 +        LOG_INFO(locals.log);
 +
 +        locals.deliverIn.buyer = locals.res.buyer;
-+        locals.deliverIn.amount = locals.res.quLocked - locals.res.fee;
++        locals.deliverIn.amount = locals.res.quLocked - locals.res.fee - locals.res.frontendFee;
 +        locals.deliverIn.assetIssuer = locals.res.swapAssetIssuer;
 +        locals.deliverIn.assetName = locals.res.swapAssetName;
 +        locals.deliverIn.minOut = locals.res.swapMinOut;
@@ -3172,6 +3471,8 @@ index 0000000..71a4939
 +    // app (a plain transfer, a wrong log index) or during an oracle outage. Only the seller can lose by
 +    // confirming, so nothing else is checked: the reservation settles exactly as if the proof had passed.
 +    // Works while the reservation exists (reserved or being verified), also after its deadline.
++public:
++    // ConfirmPayment's input and output types must be public for wallets, tools and core tests
 +    struct ConfirmPayment_input
 +    {
 +        uint64 reservationId;
@@ -3182,6 +3483,8 @@ index 0000000..71a4939
 +    };
 +    struct ConfirmPayment_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        Reservation res;
 +        ResolvePayment_input resolveIn;
 +        ResolvePayment_output resolveOut;
@@ -3189,10 +3492,10 @@ index 0000000..71a4939
 +
 +    PUBLIC_PROCEDURE_WITH_LOCALS(ConfirmPayment)
 +    {
-+        if (qpi.invocationReward() > 0)
-+        {
-+            qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+        }
++        // anything sent beyond the action fee is returned (keepers normally send nothing)
++        locals.keepIn.who = qpi.invocator();
++        locals.keepIn.paid = qpi.invocationReward();
++        CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +        if (!state.get().reservations.get(input.reservationId, locals.res))
 +        {
 +            output.returnCode = QPIPE_ERR_NOT_FOUND;
@@ -3242,7 +3545,11 @@ index 0000000..71a4939
 +            && input.params.maxWindowTicks <= QPIPE_MAX_WINDOW_TICKS
 +            && input.params.candidateFee >= QPIPE_MIN_CANDIDATE_FEE && input.params.candidateFee <= QPIPE_MAX_CANDIDATE_FEE
 +            && input.params.maxPriceAgeTicks >= QPIPE_MIN_PRICE_AGE_TICKS && input.params.maxPriceAgeTicks <= QPIPE_MAX_PRICE_AGE_TICKS
-+            && input.params.priceSource < QPIPE_PRICE_SOURCE_COUNT;
++            && input.params.priceSource < QPIPE_PRICE_SOURCE_COUNT
++            && input.params.actionFee <= QPIPE_MAX_ACTION_FEE
++            && input.params.reserveTarget <= QPIPE_MAX_RESERVE_TARGET
++            && input.params.bondBurnPercent >= QPIPE_MIN_BOND_BURN_PERCENT && input.params.bondBurnPercent <= QPIPE_MAX_BOND_BURN_PERCENT
++            && input.params.keeperPercent + input.params.bondBurnPercent <= 100;
 +    }
 +
 +    // ------------------------------------------------------- market price
@@ -3252,6 +3559,8 @@ index 0000000..71a4939
 +    // paid from the fee pool when it can cover it. The query is fixed here, so callers can't redirect it.
 +    struct SubscribePriceFeed_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        OI::Price::OracleQuery query;
 +        sint64 fee;
 +        sint64 subscriptionId;
@@ -3262,10 +3571,10 @@ index 0000000..71a4939
 +    {
 +        if (state.get().priceSubscriptionId >= 0)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            // already subscribed: nothing to do; the action fee is kept
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.subscriptionId = state.get().priceSubscriptionId;
 +            output.returnCode = QPIPE_ERR_WRONG_STATE;
 +            return;
@@ -3420,6 +3729,8 @@ index 0000000..71a4939
 +    // never be edited, so shareholders vote on exactly this token.
 +    struct RegisterTokenCandidate_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        CheckAddress_input addrIn;
 +        CheckAddress_output addrOut;
 +        CheckAddress_input routerIn;
@@ -3527,10 +3838,9 @@ index 0000000..71a4939
 +        }
 +        if (locals.rc != QPIPE_OK)
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.returnCode = locals.rc;
 +            return;
 +        }
@@ -3634,6 +3944,15 @@ index 0000000..71a4939
 +            break;
 +        case QPIPE_GOV_PRICE_SOURCE:
 +            locals.check.params.priceSource = locals.v;
++            break;
++        case QPIPE_GOV_ACTION_FEE:
++            locals.check.params.actionFee = locals.v;
++            break;
++        case QPIPE_GOV_RESERVE_TARGET:
++            locals.check.params.reserveTarget = locals.v;
++            break;
++        case QPIPE_GOV_BOND_BURN_PERCENT:
++            locals.check.params.bondBurnPercent = locals.v;
 +            break;
 +        default:
 +            locals.isParam = false;
@@ -3846,12 +4165,19 @@ index 0000000..71a4939
 +        output.totalFees = state.get().totalFees;
 +        output.totalBurned = state.get().totalBurned;
 +        output.totalDividends = state.get().totalDividends;
++        output.feeReserve = qpi.queryFeeReserve(SELF_INDEX);
++        output.totalActionFees = state.get().totalActionFees;
++        output.totalFrontendFees = state.get().totalFrontendFees;
++        output.totalBondsBurned = state.get().totalBondsBurned;
++        output.totalEvicted = state.get().totalEvicted;
 +    }
 +
 +    // Retry passing on an asset QSwap bought for a buyer (only if the first attempt failed). Anyone can
 +    // call it and pays QSwap's transfer fee; unspent QU is returned to the caller.
 +    struct RetryPipeDelivery_locals
 +    {
++        KeepActionFee_input keepIn;
++        KeepActionFee_output keepOut;
 +        QSWAP::TransferShareOwnershipAndPossession_input moveIn;
 +        QSWAP::TransferShareOwnershipAndPossession_output moveOut;
 +        SelfBalance_input balIn;
@@ -3867,10 +4193,9 @@ index 0000000..71a4939
 +        output.delivered = 0;
 +        if (!state.get().stranded.get(input.strandedId, locals.stranded))
 +        {
-+            if (qpi.invocationReward() > 0)
-+            {
-+                qpi.transfer(qpi.invocator(), qpi.invocationReward());
-+            }
++            locals.keepIn.who = qpi.invocator();
++            locals.keepIn.paid = qpi.invocationReward();
++            CALL(KeepActionFee, locals.keepIn, locals.keepOut);
 +            output.returnCode = QPIPE_ERR_NOT_FOUND;
 +            return;
 +        }
@@ -4080,6 +4405,9 @@ index 0000000..71a4939
 +        state.mut().params.candidateFee = QPIPE_DEFAULT_CANDIDATE_FEE;
 +        state.mut().params.maxPriceAgeTicks = 1200;
 +        state.mut().params.priceSource = QPIPE_PRICE_SOURCE_MEXC;
++        state.mut().params.actionFee = QPIPE_DEFAULT_ACTION_FEE;
++        state.mut().params.reserveTarget = QPIPE_DEFAULT_RESERVE_TARGET;
++        state.mut().params.bondBurnPercent = QPIPE_DEFAULT_BOND_BURN_PERCENT;
 +        state.mut().proposalFee = QPIPE_DEFAULT_PROPOSAL_FEE;
 +        state.mut().priceSubscriptionId = -1;
 +
@@ -4168,6 +4496,8 @@ index 0000000..71a4939
 +        sint64 burnAmount;
 +        sint64 perShare;
 +        sint64 idx;
++        sint64 reserve;
++        sint64 shortfall;
 +    };
 +
 +    END_EPOCH_WITH_LOCALS()
@@ -4176,6 +4506,20 @@ index 0000000..71a4939
 +        if (state.get().pendingFees > 0)
 +        {
 +            locals.burnAmount = (sint64)div((uint64)state.get().pendingFees * state.get().params.burnPercent, 100ULL);
++            // below the reserve target, burn whatever is needed to reach it (up to all pending fees) first
++            locals.reserve = qpi.queryFeeReserve(SELF_INDEX);
++            if (locals.reserve < (sint64)state.get().params.reserveTarget)
++            {
++                locals.shortfall = (sint64)state.get().params.reserveTarget - locals.reserve;
++                if (locals.shortfall > state.get().pendingFees)
++                {
++                    locals.shortfall = state.get().pendingFees;
++                }
++                if (locals.shortfall > locals.burnAmount)
++                {
++                    locals.burnAmount = locals.shortfall;
++                }
++            }
 +            if (locals.burnAmount > 0 && qpi.burn(locals.burnAmount) >= 0)
 +            {
 +                state.mut().pendingFees -= locals.burnAmount;
@@ -4189,8 +4533,8 @@ index 0000000..71a4939
 +            }
 +        }
 +
-+        // prune old used-payment records once the set is three quarters full
-+        if (state.get().usedPayments.population() > div(QPIPE_MAX_USED_PAYMENTS * 3ULL, 4ULL))
++        // prune old used-payment records once the set is half full
++        if (state.get().usedPayments.population() > div(QPIPE_MAX_USED_PAYMENTS, 2ULL))
 +        {
 +            locals.idx = state.get().usedPayments.nextElementIndex(NULL_INDEX);
 +            while (locals.idx != NULL_INDEX)
@@ -4210,10 +4554,10 @@ index 0000000..71a4939
 +};
 diff --git a/test/contract_qpipe.cpp b/test/contract_qpipe.cpp
 new file mode 100644
-index 0000000..c46c109
+index 0000000..83fc835
 --- /dev/null
 +++ b/test/contract_qpipe.cpp
-@@ -0,0 +1,2533 @@
+@@ -0,0 +1,2649 @@
 +#define NO_UEFI
 +
 +#include "contract_testing.h"
@@ -4238,11 +4582,12 @@ index 0000000..c46c109
 +static const id SH_B(5002, 2, 2, 2);
 +static const id SH_C(5003, 3, 3, 3);
 +static const id LATECOMER(5004, 4, 4, 4);
++static const id FRONTEND(6001, 1, 1, 1);
 +static const id ASSET_ISSUER(6001, 1, 1, 1);
 +
 +static const sint64 START_BALANCE = 10000000000000LL;
 +static const sint64 ORACLE_FEE = 1000;
-+static const sint64 PROOF_FEE = 2 * ORACLE_FEE;      // two log queries per proof
++static const sint64 PROOF_FEE = 2 * ORACLE_FEE + (sint64)QPIPE_DEFAULT_ACTION_FEE;   // two log queries per proof, plus the action fee
 +
 +// ------------------------------------------------------------------ byte helpers
 +
@@ -5188,7 +5533,7 @@ index 0000000..c46c109
 +    EXPECT_NE(r2.requiredMicro, r.requiredMicro);                              // different tag
 +    const sint64 buyer0 = qpipe.balance(BUYER);
 +    EXPECT_EQ((int)qpipe.submit(BUYER, r2.reservationId, 42).returnCode, (int)QPIPE_ERR_PAYMENT_USED);
-+    EXPECT_EQ(qpipe.balance(BUYER), buyer0);                                   // fee refunded
++    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 100);                             // refunded less the action fee
 +    // only the buyer may submit proof
 +    EXPECT_EQ((int)qpipe.submit(ATTACKER, r2.reservationId, 43).returnCode, (int)QPIPE_ERR_NOT_AUTHORIZED);
 +}
@@ -5206,7 +5551,7 @@ index 0000000..c46c109
 +    const sint64 seller0 = qpipe.balance(SELLER), keeper0 = qpipe.balance(KEEPER);
 +    EXPECT_EQ((int)qpipe.expire(r.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
 +    EXPECT_EQ(qpipe.balance(KEEPER) - keeper0, 50000LL);
-+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 450000LL);
++    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 325000LL);                                      // 65%: keeper 10%, 25% burned
 +    EXPECT_EQ(qpipe.getOffer(offerId).offer.quAvailable, 500000000ULL);        // QU back in the offer
 +    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
 +    EXPECT_EQ(qpipe.contractBalance(), 500000000LL);
@@ -5274,7 +5619,7 @@ index 0000000..c46c109
 +
 +    const sint64 buyer1 = qpipe.balance(BUYER);
 +    EXPECT_EQ((int)qpipe.cancelBuyRequest(cr.requestId, BUYER).returnCode, (int)QPIPE_OK);
-+    EXPECT_EQ(qpipe.balance(BUYER) - buyer1, 800000LL);                        // remaining bond back
++    EXPECT_EQ(qpipe.balance(BUYER) - buyer1, 800000LL - 100);                  // remaining bond back, less the action fee
 +    EXPECT_FALSE(qpipe.getBuyRequest(cr.requestId).found);
 +    EXPECT_EQ(qpipe.contractBalance(), 360000LL);
 +}
@@ -5297,7 +5642,7 @@ index 0000000..c46c109
 +    ASSERT_EQ((int)fr.returnCode, (int)QPIPE_OK);
 +    system.tick += 1801;
 +    EXPECT_EQ((int)qpipe.expire(fr.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
-+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 900000LL);                      // QU and fee back, plus 90% of the bond
++    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 650000LL);                      // QU and fee back, plus 65% of the bond (25% burned)
 +    EXPECT_EQ(qpipe.balance(KEEPER) - keeper0, 100000LL);
 +    EXPECT_EQ(qpipe.contractBalance(), 0LL);
 +}
@@ -5312,7 +5657,7 @@ index 0000000..c46c109
 +    const sint64 seller0 = qpipe.balance(SELLER);
 +    EXPECT_EQ((int)qpipe.cancelOffer(offerId, BUYER).returnCode, (int)QPIPE_ERR_NOT_AUTHORIZED);
 +    EXPECT_EQ((int)qpipe.cancelOffer(offerId, SELLER).returnCode, (int)QPIPE_OK);
-+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 420000000LL);
++    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 420000000LL - 100);
 +    EXPECT_EQ((int)qpipe.reserve(KEEPER, SELLER2_EVM, offerId, 10000000ULL).returnCode, (int)QPIPE_ERR_CLOSED);
 +
 +    // one settles, one expires: the expired QU goes straight back to the seller
@@ -5321,7 +5666,7 @@ index 0000000..c46c109
 +    system.tick += 1801;
 +    const sint64 seller1 = qpipe.balance(SELLER);
 +    EXPECT_EQ((int)qpipe.expire(r2.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
-+    EXPECT_EQ(qpipe.balance(SELLER) - seller1, 30000000LL + 270000);
++    EXPECT_EQ(qpipe.balance(SELLER) - seller1, 30000000LL + 195000);
 +    EXPECT_FALSE(qpipe.getOffer(offerId).found);                               // fully wound down
 +    EXPECT_EQ(qpipe.contractBalance(), qpipe.getInfo().pendingFees);
 +}
@@ -5361,7 +5706,7 @@ index 0000000..c46c109
 +    EXPECT_EQ((int)qpipe.reserve(ATTACKER, ATTACKER_EVM, oo.offerId, 100000ULL).returnCode, (int)QPIPE_ERR_LIMITS);
 +    const sint64 seller0 = qpipe.balance(SELLER);
 +    EXPECT_EQ((int)qpipe.cancelOffer(oo.offerId, SELLER).returnCode, (int)QPIPE_OK);
-+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 100000LL);
++    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 100000LL - 100);
 +}
 +
 +TEST(ContractQPipe, Limits)
@@ -5379,7 +5724,7 @@ index 0000000..c46c109
 +    EXPECT_EQ((int)qpipe.createOffer(in, SELLER, 500000000).returnCode, (int)QPIPE_ERR_INVALID_INPUT);
 +    in.windowTicks = 1800; in.price = 50000;
 +    EXPECT_EQ((int)qpipe.createOffer(in, SELLER, 500000000).returnCode, (int)QPIPE_ERR_LIMITS);          // min fill pays < 0.10
-+    EXPECT_EQ(qpipe.balance(SELLER), seller0);                                                          // every failure refunded
++    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 500);                                                    // five refusals, 100 QU each
 +
 +    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000000ULL);
 +    EXPECT_EQ((int)qpipe.reserve(BUYER, BUYER_EVM, offerId, 200000000000ULL).returnCode, (int)QPIPE_ERR_LIMITS);   // above per-trade cap
@@ -5411,13 +5756,29 @@ index 0000000..c46c109
 +    ASSERT_EQ(fee, 150000LL);
 +
 +    const sint64 a0 = qpipe.balance(SH_A);
++    setContractFeeReserve(QPIPE_CONTRACT_INDEX, 2 * (sint64)QPIPE_DEFAULT_RESERVE_TARGET);   // above the reserve target
 +    qpipe.endEpoch();
 +    QPIPE::GetInfo_output info = qpipe.getInfo();
-+    EXPECT_EQ(info.totalBurned, 30000LL);                                      // 20% burned
++    EXPECT_EQ(info.totalActionFees, 100LL);                                    // the proof's
++    EXPECT_EQ(info.totalBurned - info.totalActionFees, 30000LL);               // 20% burned
 +    const sint64 perShare = 120000 / NUMBER_OF_COMPUTORS;
 +    EXPECT_EQ(info.totalDividends, perShare * NUMBER_OF_COMPUTORS);
 +    EXPECT_EQ(qpipe.balance(SH_A) - a0, perShare * 300);
-+    EXPECT_EQ(info.pendingFees, fee - info.totalBurned - info.totalDividends);
++    EXPECT_EQ(info.pendingFees, fee - (info.totalBurned - info.totalActionFees) - info.totalDividends);
++
++    // below the reserve target, END_EPOCH burns as much as needed first: here all of it, and nothing is paid out
++    QPIPE::Reserve_output r2 = qpipe.reserve(BUYER, BUYER_EVM, offerId, 50000000ULL);
++    QPIPE::SubmitPayment_output s2 = qpipe.submit(BUYER, r2.reservationId, 2);
++    qpipe.notify(s2.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r2.requiredMicro, 6));
++    const sint64 pending2 = qpipe.getInfo().pendingFees;
++    setContractFeeReserve(QPIPE_CONTRACT_INDEX, 1000);                         // far below the target, but still running
++    const sint64 burned1 = info.totalBurned, dividends1 = info.totalDividends;
++    qpipe.endEpoch();
++    info = qpipe.getInfo();
++    EXPECT_EQ(info.totalBurned - burned1, pending2 + 100);                     // every fee, plus the second proof's action fee
++    EXPECT_EQ(info.totalDividends, dividends1);
++    EXPECT_EQ(info.pendingFees, 0LL);
++    EXPECT_EQ(info.feeReserve, 1000 + pending2);                               // burned into this contract's own reserve
 +}
 +
 +// ------------------------------------------------------------------ real mainnet replies
@@ -5557,7 +5918,7 @@ index 0000000..c46c109
 +    const sint64 seller0 = qpipe.balance(SELLER);
 +    co.rail = 2;
 +    EXPECT_EQ((int)qpipe.createOffer(co, SELLER, 500000000).returnCode, (int)QPIPE_ERR_ADDRESS);
-+    EXPECT_EQ(qpipe.balance(SELLER), seller0);
++    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 100);
 +    QPIPE::CreateBuyRequest_input br;
 +    setMemory(br, 0);
 +    br.buyerAddr = BUYER_EVM; br.price = 740000; br.quWanted = 100000000ULL; br.minFill = 1000000; br.maxFill = 100000000ULL;
@@ -5614,7 +5975,7 @@ index 0000000..c46c109
 +    QPIPE::SubmitPayment_output s = qpipe.submitPaymentRaw(in, BUYER, PROOF_FEE);
 +    EXPECT_EQ((int)s.returnCode, (int)QPIPE_ERR_INVALID_INPUT);
 +    EXPECT_EQ(s.queryId, (sint64)NULL_INDEX);
-+    EXPECT_EQ(qpipe.balance(BUYER), buyer0);                                   // fee refunded, no query sent
++    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 100);                             // refunded less the action fee, no query sent
 +    EXPECT_EQ((int)qpipe.reservation(r.reservationId).status, (int)QPIPE_RES_RESERVED);
 +    in.paymentRef.set(40, 0);
 +    EXPECT_EQ((int)qpipe.submitPaymentRaw(in, BUYER, PROOF_FEE).returnCode, (int)QPIPE_OK);
@@ -5879,7 +6240,7 @@ index 0000000..c46c109
 +    const sint64 buyer0 = qpipe.balance(BUYER);
 +    EXPECT_EQ((int)qpipe.submit(BUYER, r1.reservationId, 1, 0).returnCode, (int)QPIPE_ERR_INVALID_INPUT);   // Transfer can't be log 0
 +    EXPECT_EQ((int)qpipe.submit(BUYER, r1.reservationId, txHash(1), 1, ORACLE_FEE).returnCode, (int)QPIPE_ERR_FEE);   // two queries
-+    EXPECT_EQ(qpipe.balance(BUYER), buyer0);
++    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 200);
 +}
 +
 +// EURC (euro) and USDC (dollar) can't share an offer or buy request: each has one price.
@@ -5940,7 +6301,7 @@ index 0000000..c46c109
 +    EXPECT_TRUE(OI::EvmLogRead::isSupportedChain(t.chainId));
 +    const sint64 b0 = qpipe.balance(SELLER);
 +    EXPECT_EQ((int)qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_INVALID_INPUT);
-+    EXPECT_EQ(qpipe.balance(SELLER), b0);
++    EXPECT_EQ(qpipe.balance(SELLER), b0 - 100);
 +    t.chainId = QPIPE_TESTNET_BASE_SEPOLIA;
 +    EXPECT_EQ((int)qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_INVALID_INPUT);
 +    t.chainId = OI::EvmLogRead::ChainId::base;
@@ -5987,7 +6348,7 @@ index 0000000..c46c109
 +    EXPECT_NE(oracleEngine.getOracleSubscription((sint32)s.subscriptionId), nullptr);
 +    EXPECT_EQ(qpipe.balance(KEEPER), b0 - fee);
 +    EXPECT_EQ((int)qpipe.subscribePriceFeed(KEEPER, fee).returnCode, (int)QPIPE_ERR_WRONG_STATE);
-+    EXPECT_EQ(qpipe.balance(KEEPER), b0 - fee);
++    EXPECT_EQ(qpipe.balance(KEEPER), b0 - fee - 100);
 +    // epoch rollover, in the order the node performs it
 +    qpipe.endEpoch();
 +    oracleEngine.beginEpoch();
@@ -6070,7 +6431,7 @@ index 0000000..c46c109
 +    ASSERT_EQ((int)o.returnCode, (int)QPIPE_OK);
 +    const sint64 b0 = qpipe.balance(BUYER);
 +    EXPECT_EQ((int)qpipe.reserve(BUYER, evmAddress(0x81), o.offerId, 1000000000ULL, 2).returnCode, (int)QPIPE_ERR_PRICE_GUARD);
-+    EXPECT_EQ(qpipe.balance(BUYER), b0);
++    EXPECT_EQ(qpipe.balance(BUYER), b0 - 100);
 +    qpipe.setMarket(340000);
 +    QPIPE::Reserve_output r = qpipe.reserve(BUYER, evmAddress(0x81), o.offerId, 1000000000ULL, 2);
 +    ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
@@ -6352,14 +6713,14 @@ index 0000000..c46c109
 +    setMemory(dup, 0);
 +    dup.rail = QPIPE_RAIL_EVM_LOG; dup.address = wordFromAddress("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"); dup.chainId = OI::EvmLogRead::ChainId::base; dup.decimals = 6;
 +    EXPECT_EQ((int)qpipe.registerCandidate(dup, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_TOKEN);         // already whitelisted
-+    EXPECT_EQ(qpipe.balance(SELLER), seller0);                                                                          // every failure refunded
++    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 500);                                                                    // five refusals, 100 QU each
 +
 +    t.address = evmAddress(0x77);
 +    const sint64 contract0 = qpipe.contractBalance();
 +    QPIPE::RegisterTokenCandidate_output r = qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE + 7);
 +    ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
 +    EXPECT_EQ(r.candidateId, 1ULL);
-+    EXPECT_EQ(seller0 - qpipe.balance(SELLER), QPIPE_DEFAULT_CANDIDATE_FEE);          // fee burned, excess back
++    EXPECT_EQ(seller0 - qpipe.balance(SELLER), QPIPE_DEFAULT_CANDIDATE_FEE + 500);    // fee burned, excess back (plus the refusals above)
 +    EXPECT_EQ(qpipe.contractBalance(), contract0);
 +    EXPECT_EQ((int)qpipe.registerCandidate(t, ATTACKER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_TOKEN);   // can't queue twice
 +    QPIPE::GetTokenCandidates_output c = qpipe.getCandidates();
@@ -6420,7 +6781,7 @@ index 0000000..c46c109
 +    t.address = evmAddress(0xC0);
 +    const sint64 seller0 = qpipe.balance(SELLER);
 +    EXPECT_EQ((int)qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_CAPACITY);
-+    EXPECT_EQ(qpipe.balance(SELLER), seller0);
++    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 100);
 +    for (uint64 e = 0; e <= QPIPE_CANDIDATE_KEEP_EPOCHS; e++)
 +        qpipe.endEpoch();                                                      // candidates age out
 +    const uint16 idx = qpipe.propose(SH_A, QPIPE_GOV_ACTIVATE_CANDIDATE, (sint64)firstId);
@@ -6508,7 +6869,7 @@ index 0000000..c46c109
 +    // a minimum QSwap can't meet now is refused before the buyer pays
 +    const sint64 before = qpipe.balance(BUYER);
 +    EXPECT_EQ((int)qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, name, expected + 1).returnCode, (int)QPIPE_ERR_SWAP);
-+    EXPECT_EQ(qpipe.balance(BUYER), before);                                // bond returned
++    EXPECT_EQ(qpipe.balance(BUYER), before - 100);                          // bond returned, less the action fee
 +
 +    // exactly the quote is accepted; then someone else buys on QSwap and the price moves past it before settlement
 +    QPIPE::Reserve_output r = qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, name, expected);
@@ -6535,7 +6896,7 @@ index 0000000..c46c109
 +    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
 +    const sint64 buyer0 = qpipe.balance(BUYER);
 +    EXPECT_EQ((int)qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, assetNameFromString("NOPOOL"), 1).returnCode, (int)QPIPE_ERR_SWAP);
-+    EXPECT_EQ(qpipe.balance(BUYER), buyer0);                                // bond returned
++    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 100);                          // bond returned, less the action fee
 +}
 +
 +// ------------------------------------------------------------------ found by the fuzz test
@@ -6746,6 +7107,105 @@ index 0000000..c46c109
 +    EXPECT_EQ(qpipe.balance(BUYER), buyer1);
 +    EXPECT_EQ(qpipe.getInfo().totalTrades, 1ULL);
 +    EXPECT_FALSE(qpipe.isPaymentUsed(txHash(77), OI::EvmLogRead::ChainId::arbitrum, 3));
++}
++
++// ---------------------------------------------------- frontend fee and table exhaustion (real QPI)
++
++// A taker's frontend is paid on settlement only, out of the QU the buyer receives.
++TEST(ContractQPipe, FrontendFeeIsPaidOnSettlementOnly)
++{
++    ContractTestingQPipe qpipe;
++    qpipe.setupTokens();
++    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
++    QPIPE::Reserve_input in;
++    setMemory(in, 0);
++    in.buyerAddr = BUYER_EVM; in.offerId = offerId; in.quAmount = 50000000ULL; in.frontend = FRONTEND; in.frontendFeeBps = 50;
++    in.frontendFeeBps = QPIPE_MAX_FRONTEND_FEE_BPS + 1;
++    EXPECT_EQ((int)qpipe.reserveRaw(in, BUYER, 500000).returnCode, (int)QPIPE_ERR_INVALID_INPUT);   // over the fixed cap
++    in.frontendFeeBps = 50;
++    QPIPE::Reserve_output r = qpipe.reserveRaw(in, BUYER, 500000);
++    ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
++    QPIPE::SubmitPayment_output s = qpipe.submit(BUYER, r.reservationId, 1);
++    const sint64 buyer0 = qpipe.balance(BUYER), frontend0 = qpipe.balance(FRONTEND);
++    qpipe.notify(s.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r.requiredMicro, 6));
++    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
++    EXPECT_EQ(qpipe.balance(FRONTEND) - frontend0, 250000LL);
++    EXPECT_EQ(qpipe.balance(BUYER) - buyer0, 50000000LL - 150000 - 250000 + 500000);
++    EXPECT_EQ(qpipe.getInfo().totalFrontendFees, 250000LL);
++
++    QPIPE::Reserve_output r2 = qpipe.reserveRaw(in, BUYER, 500000);                // this one is never paid
++    ASSERT_EQ((int)r2.returnCode, (int)QPIPE_OK);
++    system.tick += 1801;
++    EXPECT_EQ((int)qpipe.expire(r2.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
++    EXPECT_EQ(qpipe.balance(FRONTEND) - frontend0, 250000LL);                  // nothing more for an unpaid one
++}
++
++// A full used-payments table must never turn a valid payment into a buyer failure.
++TEST(ContractQPipe, UsedPaymentsTableFullStillSettles)
++{
++    ContractTestingQPipe qpipe;
++    qpipe.setupTokens();
++    for (uint64 i = 0; i < QPIPE_MAX_USED_PAYMENTS; i++)
++    {
++        if (qpipe.state()->usedPayments.set(id(i + 1, 9, 9, 9), (uint16)system.epoch) == NULL_INDEX)
++            break;
++    }
++    ASSERT_GE(qpipe.state()->usedPayments.population(), QPIPE_MAX_USED_PAYMENTS - 1);
++    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
++    QPIPE::Reserve_output r = qpipe.reserve(BUYER, BUYER_EVM, offerId, 50000000ULL);
++    QPIPE::SubmitPayment_output s = qpipe.submit(BUYER, r.reservationId, 1);
++    const sint64 buyer0 = qpipe.balance(BUYER);
++    qpipe.notify(s.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r.requiredMicro, 6));
++    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
++    EXPECT_EQ(qpipe.balance(BUYER) - buyer0, 50000000LL - 150000 + 500000);
++}
++
++// With no room to record a stranded asset, the pipe isn't tried: the buyer gets QU and nothing is left in the contract.
++TEST(ContractQPipe, StrandedTableFullDeliversQuInstead)
++{
++    ContractTestingQPipe qpipe;
++    qpipe.setupTokens();
++    const uint64 name = assetNameFromString("PIPED");
++    qpipe.openPool(name, 500000000000LL, 1000000000000LL);
++    QPIPE::StrandedAsset st;
++    setMemory(st, 0);
++    st.owner = KEEPER; st.assetIssuer = ASSET_ISSUER; st.assetName = name; st.amount = 1;
++    for (uint64 i = 1; i <= QPIPE_MAX_STRANDED; i++)
++    {
++        if (qpipe.state()->stranded.set(1000 + i, st) == NULL_INDEX)
++            break;
++    }
++    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
++    QPIPE::Reserve_output r = qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, name, 1);
++    ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
++    QPIPE::SubmitPayment_output s = qpipe.submit(BUYER, r.reservationId, 1);
++    const sint64 buyer0 = qpipe.balance(BUYER);
++    qpipe.notify(s.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r.requiredMicro, 6));
++    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
++    EXPECT_EQ(qpipe.assetHeld(name, BUYER), 0);
++    EXPECT_EQ(qpipe.assetHeld(name, QPIPE_CONTRACT_ID), 0);
++    EXPECT_EQ(qpipe.balance(BUYER) - buyer0, 50000000LL - 150000 + 500000);
++}
++
++// A full offer table evicts its smallest idle offer (QU returned in full) for a larger one; a reserved offer stays.
++TEST(ContractQPipe, OfferTableFullEvictsTheSmallestIdleOffer)
++{
++    ContractTestingQPipe qpipe;
++    qpipe.setupTokens();
++    const uint64 first = qpipe.offer(ATTACKER, ATTACKER_EVM, 2000000ULL);
++    ASSERT_EQ((int)qpipe.reserve(BUYER, BUYER_EVM, first, 2000000ULL).returnCode, (int)QPIPE_OK);
++    for (uint64 i = 1; i < QPIPE_MAX_OFFERS; i++)
++        qpipe.offer(ATTACKER, ATTACKER_EVM, 2000000ULL + i);
++    ASSERT_EQ(qpipe.state()->offers.population(), QPIPE_MAX_OFFERS);
++    const sint64 attacker0 = qpipe.balance(ATTACKER), seller0 = qpipe.balance(SELLER);
++    EXPECT_EQ((int)qpipe.createOffer(qpipe.offerInput(SELLER_EVM, 740000, 3), SELLER, 2000000).returnCode, (int)QPIPE_ERR_CAPACITY);
++    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 100);
++    QPIPE::CreateOffer_output o = qpipe.createOffer(qpipe.offerInput(SELLER_EVM, 740000, 3), SELLER, 500000000);
++    ASSERT_EQ((int)o.returnCode, (int)QPIPE_OK);
++    EXPECT_EQ(qpipe.balance(ATTACKER) - attacker0, 2000001LL);
++    EXPECT_TRUE(qpipe.getOffer(first).found);
++    EXPECT_FALSE(qpipe.getOffer(first + 1).found);
++    EXPECT_EQ(qpipe.getInfo().totalEvicted, 1ULL);
 +}
 diff --git a/test/test.vcxproj b/test/test.vcxproj
 index 371cad9..b33cf86 100644

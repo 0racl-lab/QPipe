@@ -25,7 +25,7 @@ QPipe is a peer-to-peer desk for trading QU against stablecoins (Circle's USDC a
 - **Stablecoins straight into Qubic assets.** A buyer can have their QU delivered as any asset with a QSwap pool, bought on QSwap in the same step the payment is proven. If the swap can't meet the buyer's minimum, they get the QU instead
 - **Built to grow.** The same lock-and-prove design extends to new chains, Bitcoin, selling any Qubic token and, as separate contracts, event outcomes, parametric cover, bounties and marketplaces as Qubic's oracles grow (see *Built to grow*)
 - **Damage is contained to one trade.** There is no pool to drain, and value at risk is capped per trade and per offer
-- **No funding requested.** QPipe asks computors only to allow the contract. Its revenue is a 0.3% taker fee in QU: 80% to QPIPE shareholders each epoch, 20% burned to refill QPipe's own execution fee reserve
+- **No funding requested.** QPipe asks computors only to allow the contract. Its revenue is a 0.3% taker fee in QU: 80% to QPIPE shareholders each epoch, 20% burned to refill QPipe's own execution fee reserve (more, up to all of it, whenever the reserve is below its target)
 
 ---
 
@@ -51,7 +51,7 @@ A bridge that brings stablecoins in would hold a vault of user funds, the most-a
 | 4 | Buyer submits the transaction hash and the Transfer's log index; the contract queries the oracle for that log and its companion (the authorization just before it, or the router's `Paid` just after it) | Same |
 | Seller confirms | The seller can also settle a reservation without any proof (`ConfirmPayment`), for example when a buyer paid outside the app | Same |
 | 5 | When both logs match: QU to the buyer, bond back, fee to the contract | Same |
-| No payment in time | QU returns to the offer; bond to the seller (10% to whoever triggers the expiry) | QU and fee return to the seller; bond share to the seller |
+| No payment in time | QU returns to the offer; bond: 10% to whoever triggers the expiry, 25% burned, the rest to the seller | QU and fee return to the seller; bond share split the same way |
 
 **Partial fills.** Offers and requests fill in pieces: many buyers can each reserve part of one offer, and many sellers can each fill part of one request, every piece being its own trade with its own payment and deadline. The final remainder of an offer or request can always be taken even when it is below the minimum trade size, as long as it still pays at least 0.10, so nothing is left stranded. A payment itself is never partial: each trade settles on one transfer of the exact amount.
 
@@ -183,7 +183,7 @@ There is no admin identity in QPipe. Settings change only through Qubic's standa
 - **Who can propose:** any QPIPE shareholder, one active proposal each, for a burned fee (1M QU, itself votable)
 - **Who can vote:** one vote per share. Voting rights are fixed when a proposal is created, so buying shares mid-vote can't swing it
 - **What passes:** at least two-thirds of all 676 shares must vote, and "yes" must win with more than a third of all shares. Accepted changes apply at the end of the epoch
-- **Hard limits no vote can exceed:** taker fee ≤ 1%, bond ≤ 10%, minimum bond ≤ 1M QU, keeper share ≤ 50%, per-trade cap ≤ 1T QU, per-offer cap ≤ 10T QU and ≥ the per-trade cap, payment windows 60–86,400 ticks with minimum ≤ maximum, grace 60–86,400 ticks, retry limit 1–20, proposal fee ≤ 1B QU, candidate fee 100M–100B QU, market price age 60–86,400 ticks, price source one of four listed. A proposal that passes but breaks any limit changes nothing
+- **Hard limits no vote can exceed:** frontend fee ≤ 0.5% (a constant, not votable), action fee ≤ 1M QU, reserve target ≤ 10T QU, burned bond share 10–50%, taker fee ≤ 1%, bond ≤ 10%, minimum bond ≤ 1M QU, keeper share ≤ 50%, per-trade cap ≤ 1T QU, per-offer cap ≤ 10T QU and ≥ the per-trade cap, payment windows 60–86,400 ticks with minimum ≤ maximum, grace 60–86,400 ticks, retry limit 1–20, proposal fee ≤ 1B QU, candidate fee 100M–100B QU, market price age 60–86,400 ticks, price source one of four listed. A proposal that passes but breaks any limit changes nothing
 - **New tokens:** anyone registers a token as a candidate for a burned fee (1B QU at launch, so filling the 16 candidate slots to block real proposals is costly; shareholders can set it between 100M and 100B QU as the QU price moves); the contract validates its address format and chain and stores it unchangeably. Shareholders then vote to activate "candidate #N", so they vote on exactly that token. Unused candidates expire after 4 epochs; ids are never reused
 - **Disabling a token** (for example if an issuer is compromised) is also a vote, and blocks new trades only; open reservations still settle against the stored token
 
@@ -194,6 +194,9 @@ There is no admin identity in QPipe. Settings change only through Qubic's standa
 | Taker fee | 0.3% of settled QU (buyer on sell offers, seller on buy requests) | 80% QPIPE shareholders each epoch, 20% burned to refill QPipe's own execution fee reserve |
 | Maker fee | 0 | Free listings |
 | Oracle fees | 2,000 QU per proof submitted (two log queries), paid by the buyer | Burned by the oracle system |
+| Action fee | 100 QU (votable, up to 1M) on each proof, cancel and refused call; whatever the caller sent beyond it is returned | Burned into QPipe's execution fee reserve |
+| Lapsed bond | 25% of the bond of a reservation that wasn't paid in time (votable 10–50%) | Burned into QPipe's execution fee reserve |
+| Frontend fee (optional) | Up to 0.5% of the trade, set by the app the taker uses, paid on settlement only | The frontend that brought the trade; QPipe keeps none of it |
 | Forfeited bond | 1% of the trade, minimum 100,000 QU | 90% to the seller, 10% to whoever expires the reservation |
 | Proposal / candidate fees | 1M / 1B QU | Burned; candidate fee adjustable by vote (100M–100B) |
 | Price feed | About 10,000 QU per epoch (one update a minute) | Paid by whoever renews the subscription, or from the fee pool |
@@ -218,6 +221,11 @@ Every Qubic contract pays for the computing it uses from its own balance, called
 
 So at the end of every epoch, QPipe burns 20% of the fees it collected that week to refill its own reserve and pays the other 80% to shareholders. Shareholders can change the 20% by vote. The more QPipe is used, the more fuel it earns, so busy weeks pay for themselves. The QU paid to register a new token candidate is burned the same way.
 
+The IPO's burned bids are the starting reserve. Three more things stop it running down:
+- **A reserve target** (1B QU at launch, votable). While the reserve is below it, the epoch's fees are burned first, up to all of them, before any dividend.
+- **A small action fee** (100 QU at launch, votable) on every proof, cancel and refused call, burned into the reserve, so nobody can make the contract work for free by sending calls it will refuse. Failures that aren't the caller's doing (the oracle refusing a proof's query) are still refunded in full.
+- **A quarter of every lapsed bond is burned.** So reserving your own offer from a second wallet, to clog the reservation table, costs QU every time.
+
 QPipe's routine work is light. Its heaviest job is clearing out old payment records (they're kept for 52 epochs so a payment can never be claimed twice), and that only runs when the table holding them is three-quarters full, not every epoch.
 
 **Is this a bridge?**
@@ -233,7 +241,8 @@ No. Nothing is locked on the other chain, no wrapped token is minted, and no sig
 - **Permissionless clean-up**: anyone can expire an overdue reservation and earns a share of the bond
 - **Market-priced trades fail safe**: floating and guarded offers and requests can't be taken without a fresh market price, and a reservation's price never changes once made
 - **Piped trades fail safe**: if the QSwap swap can't meet the buyer's minimum, the buyer receives the QU instead; QPipe never keeps the asset
-- **Every failed call is refunded in full**
+- **A failed call returns everything but a small action fee** (100 QU at launch), which refills QPipe's execution fee reserve; failures that aren't the caller's doing are refunded in full
+- **No table can be used to lose or lock funds.** Each was filled to capacity in a test: a full used-payments table still settles a valid payment (each proof is already bound to its reservation), a full stranded-asset table sends the buyer QU instead of attempting the swap, a full offer or request table replaces its smallest idle entry with a larger new one and refunds it in full, and a full reservation table only delays new reservations, at the cost of bonds
 - **No testnet tokens, ever**: a token candidate on a chain the oracle doesn't serve, or on a known EVM testnet (Sepolia, Holesky, Hoodi, Base/Arbitrum/OP Sepolia, Amoy, Fuji, BSC testnet), is refused before any vote, even though `EvmLogRead` lists Sepolia. Testnet tokens are free, so a mistaken vote could otherwise let worthless payments buy real QU
 - **QU sent by mistake goes back**: a plain transfer from a wallet to the contract address (not a procedure call) is returned to the sender at once through `POST_INCOMING_TRANSFER`. QU arriving from other contracts isn't bounced, to avoid loops between contracts; it joins the fee pool rather than being stranded
 
@@ -243,20 +252,20 @@ None outside Qubic. QPI plus the `EvmLogRead` and `Price` oracle interfaces, and
 
 ## Capacity
 
-Contract state is about 15 MB (about 1.5% of the 1 GB limit): 4,096 offers, 4,096 buy requests, 8,192 open reservations, 16 tokens, 16 token candidates, 16 proposal slots and 262,144 used-payment records.
+Contract state is about 7.1 MB (7,108,816 bytes, measured against the real QPI; about 0.7% of the 1 GB limit): 4,096 offers, 4,096 buy requests, 8,192 open reservations, 16 tokens, 16 token candidates, 16 proposal slots, 64 stranded-asset records and 32,768 used-payment records, kept for 4 epochs.
 
 ## Testing and review
 
 - Passes the official `contract-verify` compliance check
 - Type-checks inside current `qubic/core` (`develop`) with no errors attributable to QPipe
-- 88 native test scenarios pass under AddressSanitizer and UBSan, covering router payments (every field of `Paid`, the token's own `Transfer` still required, transfer-fee tokens, the old-payment attack, router candidates through a vote), seller confirmation, every malformed or malicious log, replay, payment hijack, reuse of old or unrelated payments, forged or mismatched authorizations, either half of a proof failing or being lost, oracle timeouts, queries lost at epoch end, expiry payouts, both trade directions, partial fills and remainders, QU sent to the contract by mistake, the price feed subscription, floating prices with floors and ceilings, price guards and stop-losses, stale prices, the QSwap pipe (asset delivered, QU fallback in five failure cases, target checks, stranded-asset retry), the rail and one-currency rules and governance: shareholder-only proposals, quorum and majority, rights fixed at proposal time, every parameter at its limit, every out-of-bounds change rejected, the candidate token lifecycle and index wrap-around. The voting tests run core's own shareholder-proposal macros
+- 102 native test scenarios pass under AddressSanitizer and UBSan, covering the frontend fee, the action fee, the reserve target, the bond burn, every table filled to capacity, router payments (every field of `Paid`, the token's own `Transfer` still required, transfer-fee tokens, the old-payment attack, router candidates through a vote), seller confirmation, every malformed or malicious log, replay, payment hijack, reuse of old or unrelated payments, forged or mismatched authorizations, either half of a proof failing or being lost, oracle timeouts, queries lost at epoch end, expiry payouts, both trade directions, partial fills and remainders, QU sent to the contract by mistake, the price feed subscription, floating prices with floors and ceilings, price guards and stop-losses, stale prices, the QSwap pipe (asset delivered, QU fallback in five failure cases, target checks, stranded-asset retry), the rail and one-currency rules and governance: shareholder-only proposals, quorum and majority, rights fixed at proposal time, every parameter at its limit, every out-of-bounds change rejected, the candidate token lifecycle and index wrap-around. The voting tests run core's own shareholder-proposal macros
 - Two tests run the real signed USDC payment on Base through the contract using the oracle's actual replies for both logs: it settles a reservation made for that payment, and it is refused by a reservation it wasn't signed for, even with signer, payee and amount all matching
 - Three more feed the contract's log decoder real mainnet bytes, to prove it reads `EvmLogRead` replies correctly: a USDC transfer on Base (log 66 of a 73-log transaction), a non-Transfer log that is rejected, and a USDT0 transfer on Arbitrum used purely as a sample of real Transfer bytes. These are decoding tests only. USDT0 is not a launch token and can't be traded, because it doesn't support EIP-3009
-- 116 security checks were each disabled in turn; a test caught every one
+- 116 security checks were each disabled in turn; a test caught every one (the fee and table-limit safeguards added since have their own tests and will go through the same check before the vote)
 - The router has its own suite (`evm/`): 17 Foundry tests including 2,000-run fuzzing, the exact log order QPipe relies on, tokens with and without return values, every revert path, and deployment at the same address on different chains; 12 deliberate bugs, each caught
-- A randomized stress test runs thousands of random trading sequences (many partial fills, router and EIP-3009 tokens, seller confirmations, right, wrong and replayed payments, oracle failures, expiries, cancellations, market moves, QSwap failures and epoch changes) and checks after every action that no QU is created or lost, every QU held is owed to someone, and no payment settles twice or wrongly. 5,000 runs of 600 actions pass. It found two bookkeeping bugs, both fixed and covered by tests: a sold-out offer wasn't removed from the table, and a buy request emptied by an unpaid last fill stayed open
-- The same scenarios (70) are ported to `qubic/core`'s own GoogleTest harness (`test/contract_qpipe.cpp`), where they run against the real oracle engine (including a real `Price` subscription, matched against one built with core's own currency ids), real shareholder voting, real QX share transfers and the real QSwap contract (a pipe that buys the asset, and one that falls back to QU)
-- **Before the vote:** a green run of the core GoogleTest suite, core developer review of the PR, an independent audit (contract and router), and a multi-node testnet run against Ethereum Sepolia, including a real router payment. The proposal is opened only after all four, and the code is frozen from then on
+- A randomized stress test runs thousands of random trading sequences (many partial fills, router and EIP-3009 tokens, seller confirmations, right, wrong and replayed payments, oracle failures, expiries, cancellations, market moves, QSwap failures and epoch changes) and checks after every action that no QU is created or lost, every QU held is owed to someone, and no payment settles twice or wrongly. It also uses frontend fees and votes the new fee settings at random. 2,000 runs of 600 actions pass. It found two bookkeeping bugs, both fixed and covered by tests: a sold-out offer wasn't removed from the table, and a buy request emptied by an unpaid last fill stayed open
+- The same scenarios (74) are ported to `qubic/core`'s own GoogleTest harness (`test/contract_qpipe.cpp`), and **all 74 pass** compiled against the real QPI (core-lite, on Linux). They run against the real oracle engine (including a real `Price` subscription, matched against one built with core's own currency ids), real shareholder voting, real QX share transfers and the real QSwap contract (a pipe that buys the asset, and one that falls back to QU)
+- **Before the vote:** a green run of the core GoogleTest suite in core's own MSVC build (it already passes against the real QPI on Linux), core developer review of the PR, an independent audit (contract and router), and a multi-node testnet run against Ethereum Sepolia, including a real router payment. The proposal is opened only after all four, and the code is frozen from then on
 
 ## Known limits
 

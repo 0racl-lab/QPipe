@@ -237,6 +237,8 @@ struct MockChain
     std::map<id, sint64> balances;
     uint32 tick = 1000; uint16 epoch = 250;
     sint64 burned = 0, dividends = 0, oracleFeesBurned = 0;
+    // QPIPE's execution fee reserve: starts above the default target (tests about the target lower it); burns add to it
+    sint64 selfReserve = 1000000000000LL;
     sint64 nextQueryId = 1000;
     std::vector<MockQuery> queries;
     std::map<sint64, uint8> queryStatus;
@@ -468,7 +470,7 @@ struct QpiCtx
     sint64 burn(sint64 amt) const
     {
         auto& b = chain().balances; if (b[MOCK_CONTRACT_ID] < amt) return -amt;
-        b[MOCK_CONTRACT_ID] -= amt; chain().burned += amt; return b[MOCK_CONTRACT_ID];
+        b[MOCK_CONTRACT_ID] -= amt; chain().burned += amt; chain().selfReserve += amt; return b[MOCK_CONTRACT_ID];
     }
     bool distributeDividends(sint64 perShare) const
     {
@@ -510,7 +512,7 @@ struct QpiCtx
         return sid;
     }
     DateAndTime now() const { return DateAndTime{chain().nowValue}; }
-    sint64 queryFeeReserve(uint32 contractIndex) const { return contractIndex == QSWAP_CONTRACT_INDEX ? chain().qswapFeeReserve : 1; }
+    sint64 queryFeeReserve(uint32 contractIndex) const { return contractIndex == QSWAP_CONTRACT_INDEX ? chain().qswapFeeReserve : chain().selfReserve; }
     bool getEntity(const id& who, Entity& e) const { memset(&e, 0, sizeof(e)); e.publicKey = who; e.incomingAmount = chain().balances[who]; return true; }
     uint32 tick() const { return chain().tick; }
     uint16 epoch() const { return chain().epoch; }

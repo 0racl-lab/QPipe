@@ -182,7 +182,7 @@ struct H
         ASSERT_EQ(sp.returnCode, QPIPE_OK);
         notify(sp.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, bevm, sevm, requiredMicro, 6));
     }
-    QPIPE::SubmitPayment_output submit(const id& who, uint64 resId, uint64 txn, uint64 logIndex = 1, sint64 fee = 2000)
+    QPIPE::SubmitPayment_output submit(const id& who, uint64 resId, uint64 txn, uint64 logIndex = 1, sint64 fee = 2000 + QPIPE_DEFAULT_ACTION_FEE)
     {
         QPIPE::SubmitPayment_input in{}; in.paymentRef = ref64(hash32(txn)); in.reservationId = resId; in.paymentIndex = logIndex;
         return SubmitPayment(in, who, fee);
@@ -399,8 +399,9 @@ TEST(QPIPE, ExpiryPaysSellerAndKeeper)
     EXPECT_EQ(h.submit(BUYER, r.reservationId, 1).returnCode, QPIPE_ERR_DEADLINE);   // too late, never submitted
     sint64 s0 = bal(SELLER), k0 = bal(KEEPER);
     EXPECT_EQ(h.ExpireReservation({r.reservationId}, KEEPER).returnCode, QPIPE_OK);
-    EXPECT_EQ(bal(KEEPER) - k0, 50000);
-    EXPECT_EQ(bal(SELLER) - s0, 450000);
+    EXPECT_EQ(bal(KEEPER) - k0, 50000);                                      // keeper 10%
+    EXPECT_EQ(bal(SELLER) - s0, 325000);                                     // seller 65%; 25% burned
+    EXPECT_EQ(h.GetInfo({}).totalBondsBurned, 125000);
     EXPECT_EQ(h.GetOffer({off}).offer.quAvailable, 500000000u);              // QU back in the offer
     EXPECT_FALSE(h.resExists(r.reservationId));
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), 500000000);
@@ -455,13 +456,13 @@ TEST(QPIPE, BuyRequestFlow)
     auto sp = h.submit(BUYER, fr.reservationId, 5);
     h.notify(sp.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, fr.requiredMicro, 6));
     EXPECT_FALSE(h.resExists(fr.reservationId));
-    EXPECT_EQ(bal(BUYER) - b0, 120000000 + 1200000 - 2000);                             // QU + bond share, minus oracle fees
+    EXPECT_EQ(bal(BUYER) - b0, 120000000 + 1200000 - 2100);                             // QU + bond share, minus oracle fees
     EXPECT_EQ(h.GetInfo({}).pendingFees, 360000);
 
     // cancel the rest: remaining bond back
     sint64 b1 = bal(BUYER);
     EXPECT_EQ(h.CancelBuyRequest({cr.requestId}, BUYER).returnCode, QPIPE_OK);
-    EXPECT_EQ(bal(BUYER) - b1, 800000);
+    EXPECT_EQ(bal(BUYER) - b1, 800000 - 100);                                           // bond back, less the action fee
     EXPECT_FALSE(h.GetBuyRequest({cr.requestId}).found);
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), 360000);
 }
@@ -478,7 +479,7 @@ TEST(QPIPE, BuyRequestUnpaidFill)
     ASSERT_EQ(fr.returnCode, QPIPE_OK);
     chain().tick += 1801;
     EXPECT_EQ(h.ExpireReservation({fr.reservationId}, KEEPER).returnCode, QPIPE_OK);
-    EXPECT_EQ(bal(SELLER) - s0, 900000);                                                // all QU + fee back, plus 90% of the bond
+    EXPECT_EQ(bal(SELLER) - s0, 650000);                                                // all QU + fee back, plus 65% of the bond (25% burned)
     EXPECT_EQ(bal(KEEPER), 100000);
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), 0);
 }
@@ -492,7 +493,7 @@ TEST(QPIPE, CancelOfferWhileReserved)
     sint64 s0 = bal(SELLER);
     EXPECT_EQ(h.CancelOffer({off}, BUYER).returnCode, QPIPE_ERR_NOT_AUTHORIZED);
     EXPECT_EQ(h.CancelOffer({off}, SELLER).returnCode, QPIPE_OK);
-    EXPECT_EQ(bal(SELLER) - s0, 420000000);
+    EXPECT_EQ(bal(SELLER) - s0, 420000000 - 100);
     EXPECT_EQ(h.reserve(KEEPER, SELLER2_EVM, off, 10000000ULL).returnCode, QPIPE_ERR_CLOSED);
     // one settles, one expires: the QU of the expired one goes straight back to the seller
     auto sp = h.submit(BUYER, r1.reservationId, 1);
@@ -500,7 +501,7 @@ TEST(QPIPE, CancelOfferWhileReserved)
     chain().tick += 1801;
     sint64 s1 = bal(SELLER);
     EXPECT_EQ(h.ExpireReservation({r2.reservationId}, KEEPER).returnCode, QPIPE_OK);
-    EXPECT_EQ(bal(SELLER) - s1, 30000000 + 270000);
+    EXPECT_EQ(bal(SELLER) - s1, 30000000 + 195000);                                     // QU back, plus 65% of the 300,000 bond
     EXPECT_FALSE(h.GetOffer({off}).found);                                              // fully wound down
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), h.GetInfo({}).pendingFees);
 }
@@ -532,7 +533,7 @@ TEST(QPIPE, OfferRemainderStillPaysTheMinimum)
     EXPECT_EQ(h.reserve(ATTACKER, ATTACKER_EVM, off, 100000ULL).returnCode, QPIPE_ERR_LIMITS);
     sint64 s0 = bal(SELLER);
     EXPECT_EQ(h.CancelOffer({off}, SELLER).returnCode, QPIPE_OK);                       // the seller takes it back instead
-    EXPECT_EQ(bal(SELLER) - s0, 100000);
+    EXPECT_EQ(bal(SELLER) - s0, 100000 - 100);
 }
 
 TEST(QPIPE, Limits)
@@ -544,7 +545,7 @@ TEST(QPIPE, Limits)
     in.minFill = 1000000; in.tokenMask = 4; EXPECT_EQ(h.CreateOffer(in, SELLER, 500000000).returnCode, QPIPE_ERR_TOKEN); // no token 2
     in.tokenMask = 3; in.windowTicks = 10; EXPECT_EQ(h.CreateOffer(in, SELLER, 500000000).returnCode, QPIPE_ERR_INVALID_INPUT);
     in.windowTicks = 1800; in.price = 50000; EXPECT_EQ(h.CreateOffer(in, SELLER, 500000000).returnCode, QPIPE_ERR_LIMITS); // min fill pays < 0.10 USDT
-    EXPECT_EQ(bal(SELLER), 0);                                                                // every failure refunded
+    EXPECT_EQ(bal(SELLER), -500);                                                             // every failure refunded, less the 100 QU action fee
     uint64 off = h.offer(SELLER, SELLER_EVM, 500000000000ULL);
     EXPECT_EQ(h.reserve(BUYER, BUYER_EVM, off, 200000000000ULL).returnCode, QPIPE_ERR_LIMITS); // above per-trade cap
     EXPECT_EQ(h.reserve(BUYER, BUYER_EVM, off, 500000ULL).returnCode, QPIPE_ERR_LIMITS);       // below min fill
@@ -572,9 +573,10 @@ TEST(QPIPE, EndEpochAndListing)
     ASSERT_EQ(fee, 150000);
     h.endEpoch();
     auto info = h.GetInfo({});
-    EXPECT_EQ(info.totalBurned, 30000);
+    EXPECT_EQ(info.totalBurned, 30000 + 100);                                // 20% of fees, plus the proof's action fee
+    EXPECT_EQ(info.totalActionFees, 100);
     EXPECT_EQ(info.totalDividends, (120000 / 676) * 676);
-    EXPECT_EQ(info.pendingFees, fee - info.totalBurned - info.totalDividends);
+    EXPECT_EQ(info.pendingFees, fee - (info.totalBurned - info.totalActionFees) - info.totalDividends);
 }
 
 // Real EvmLogRead reply from mainnet (query 170524548989452288, tick 79,406,681, 676/676 commits).
@@ -603,7 +605,7 @@ TEST(QPIPE, RealMainnetReplyNonTransferRejected)
     ASSERT_EQ(rs.returnCode, QPIPE_OK);
     QPIPE::SubmitPayment_input sp{}; sp.reservationId = rs.reservationId; sp.paymentIndex = 1;
     hexTo("b421fa7dd5aba6ea91f9c8758018ad1d266386cef3e0dbccb147fbbd403834f7", buf, 32); for (int i = 0; i < 32; i++) sp.paymentRef.set(i, buf[i]);
-    auto so = h.SubmitPayment(sp, BUYER, 2000);
+    auto so = h.SubmitPayment(sp, BUYER, 2100);
     ASSERT_EQ(so.returnCode, QPIPE_OK);
     EXPECT_EQ(chain().queries.back().query.chainId, 1u);
     h.notify(so.queryId, ORACLE_QUERY_STATUS_SUCCESS, r);
@@ -654,7 +656,7 @@ static uint64 realSetup(H& h, const Word& sellerEvm, const Word& buyerEvm, uint6
     EXPECT_EQ(rs.returnCode, QPIPE_OK);
     requiredMicro = rs.requiredMicro;
     QPIPE::SubmitPayment_input sp{}; sp.reservationId = rs.reservationId; sp.paymentIndex = 1; sp.paymentRef = ref64(wordFromHex(REAL_TX));
-    auto so = h.SubmitPayment(sp, BUYER, 2000);
+    auto so = h.SubmitPayment(sp, BUYER, 2100);
     EXPECT_EQ(so.returnCode, QPIPE_OK);
     queryId = so.queryId;
     return rs.reservationId;
@@ -713,7 +715,7 @@ TEST(QPIPE, RealMainnetBaseUsdcTransferSettles)
     ASSERT_EQ(rs.returnCode, QPIPE_OK);
     ASSERT_EQ(rs.requiredMicro, 1850625900ULL);             // exactly what the real transfer moved
     QPIPE::SubmitPayment_input sp{}; sp.reservationId = rs.reservationId; sp.paymentIndex = 66; sp.paymentRef = ref64(wordFromHex(BASE_TX));
-    auto so = h.SubmitPayment(sp, BUYER, 2000);
+    auto so = h.SubmitPayment(sp, BUYER, 2100);
     ASSERT_EQ(so.returnCode, QPIPE_OK);
     EXPECT_EQ(chain().queries.back().query.chainId, OI::EvmLogRead::ChainId::base);
     EXPECT_EQ(chain().queries.back().query.logIndex, 66u);
@@ -767,7 +769,7 @@ TEST(QPIPE, RailRequiredOnTokensOffersAndRequests)
     QPIPE::CreateOffer_input co{}; co.sellerAddr = SELLER_EVM; co.price = 740000; co.minFill = 1000000; co.maxFill = 100000000000ULL; co.windowTicks = 1800; co.tokenMask = 1;
     sint64 before = bal(SELLER);
     co.rail = 2; EXPECT_EQ(h.CreateOffer(co, SELLER, 500000000).returnCode, QPIPE_ERR_ADDRESS);
-    EXPECT_EQ(bal(SELLER), before);
+    EXPECT_EQ(bal(SELLER), before - 100);              // refused: all back but the 100 QU action fee
     QPIPE::CreateBuyRequest_input br{}; br.buyerAddr = BUYER_EVM; br.price = 740000; br.quWanted = 100000000ULL; br.minFill = 1000000; br.maxFill = 100000000ULL; br.windowTicks = 1800; br.tokenMask = 1;
     br.rail = 0; EXPECT_EQ(h.CreateBuyRequest(br, BUYER, 1000000).returnCode, QPIPE_ERR_ADDRESS);
 
@@ -807,12 +809,12 @@ TEST(QPIPE, EvmPaymentRefMustBeZeroPadded)
     QPIPE::SubmitPayment_input in{}; in.paymentRef = ref64(hash32(1)); in.reservationId = r.reservationId; in.paymentIndex = 1;
     in.paymentRef.set(40, 1);                               // junk after the 32-byte tx hash would make a second key for the same payment
     sint64 before = bal(BUYER);
-    auto sp = h.SubmitPayment(in, BUYER, 2000);
+    auto sp = h.SubmitPayment(in, BUYER, 2100);
     EXPECT_EQ(sp.returnCode, QPIPE_ERR_INVALID_INPUT);
-    EXPECT_EQ(bal(BUYER), before);                          // fee refunded
+    EXPECT_EQ(bal(BUYER), before - 100);                          // fee refunded
     EXPECT_EQ(chain().queries.size(), 0u);
     in.paymentRef.set(40, 0);
-    EXPECT_EQ(h.SubmitPayment(in, BUYER, 2000).returnCode, QPIPE_OK);
+    EXPECT_EQ(h.SubmitPayment(in, BUYER, 2100).returnCode, QPIPE_OK);
 }
 
 TEST(QPIPE, ReplayKeyIncludesRail)
@@ -886,14 +888,14 @@ TEST(QPIPE, OldUnrelatedTransferCannotBeClaimed)
     h.notifyRaw(sp.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, oldAmount, 6));
     ASSERT_TRUE(h.resExists(r.reservationId));
     EXPECT_EQ(h.res(r.reservationId).buyerFailures, 1);
-    EXPECT_EQ(bal(ATTACKER), a0 - 2000);                                   // no QU for a payment they never made, just the proof fee
+    EXPECT_EQ(bal(ATTACKER), a0 - 2100);                                   // no QU for a payment they never made, just the proof fee
     EXPECT_EQ(h.GetInfo({}).totalTrades, 0u);
     // the same with the authorization log missing entirely (the old transfer was log 0 of its tx)
     sp = h.submit(ATTACKER, r.reservationId, 778, 1);
     h.notifyRaw(sp.authQueryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, oldAmount, 6));
     h.notifyRaw(sp.queryId, ORACLE_QUERY_STATUS_SUCCESS, codeOnly(OI::EvmLogRead::RESULT_LOG_INDEX_OUT_OF_RANGE));
     EXPECT_EQ(h.res(r.reservationId).buyerFailures, 2);
-    EXPECT_EQ(bal(ATTACKER), a0 - 4000);
+    EXPECT_EQ(bal(ATTACKER), a0 - 4200);
 }
 
 // Real signed USDC payment on Base (20 Nov 2026), read through Qubic's oracle from sergey.live:
@@ -926,7 +928,7 @@ TEST(QPIPE, RealSignedUsdcPaymentSettles)
     ASSERT_TRUE(h.s->reservations.get(rid, r));
     r.authNonce = SIGNED_NONCE; r.requiredMicro = 100000; h.s->reservations.set(rid, r);
     QPIPE::SubmitPayment_input sp{}; sp.reservationId = rid; sp.paymentIndex = 1; sp.paymentRef = ref64(wordFromHex(SIGNED_TX));
-    auto so = h.SubmitPayment(sp, BUYER, 2000);
+    auto so = h.SubmitPayment(sp, BUYER, 2100);
     ASSERT_EQ(so.returnCode, QPIPE_OK);
     EXPECT_EQ(chain().queries[chain().queries.size() - 2].query.logIndex, 0u);     // asks for log 0: the authorization
     EXPECT_EQ(chain().queries.back().query.logIndex, 1u);                          // and log 1: the transfer
@@ -951,7 +953,7 @@ TEST(QPIPE, RealSignedPaymentForAnotherReservationIsRefused)
     QPIPE::Reservation r; ASSERT_TRUE(h.s->reservations.get(rid, r));
     r.requiredMicro = 100000; h.s->reservations.set(rid, r);                       // even with the amount lined up
     QPIPE::SubmitPayment_input sp{}; sp.reservationId = rid; sp.paymentIndex = 1; sp.paymentRef = ref64(wordFromHex(SIGNED_TX));
-    auto so = h.SubmitPayment(sp, ATTACKER, 2000);
+    auto so = h.SubmitPayment(sp, ATTACKER, 2100);
     ASSERT_EQ(so.returnCode, QPIPE_OK);
     h.notifyRaw(so.authQueryId, ORACLE_QUERY_STATUS_SUCCESS, realSignedAuthReply());
     h.notifyRaw(so.queryId, ORACLE_QUERY_STATUS_SUCCESS, realSignedTransferReply());
@@ -1084,7 +1086,7 @@ TEST(QPIPE, SecondQueryRefusedResolvesAsOracleFailure)
     auto sp = h.submit(BUYER, r.reservationId, 1);
     ASSERT_EQ(sp.returnCode, QPIPE_OK);
     EXPECT_EQ(sp.queryId, NULL_INDEX);
-    EXPECT_EQ(b0 - bal(BUYER), 1000);                                                // only the query that went out is paid for
+    EXPECT_EQ(b0 - bal(BUYER), 1000 + 100);                                                             // only the query that went out is paid for
     chain().oracleAcceptsBeforeReject = -1;
     h.notifyRaw(sp.authQueryId, ORACLE_QUERY_STATUS_SUCCESS, authLog(USDT_ARB, BUYER_EVM, nonce));
     EXPECT_EQ(h.res(r.reservationId).status, QPIPE_RES_RESERVED);
@@ -1110,7 +1112,7 @@ TEST(QPIPE, ProofRulesAndNonces)
     sint64 b0 = bal(BUYER);
     EXPECT_EQ(h.submit(BUYER, r1.reservationId, 1, 0).returnCode, QPIPE_ERR_INVALID_INPUT);       // the Transfer can't be log 0
     EXPECT_EQ(h.submit(BUYER, r1.reservationId, 1, 1, 1000).returnCode, QPIPE_ERR_FEE);          // two queries: 2,000 QU
-    EXPECT_EQ(bal(BUYER), b0);                                                       // both refunded
+    EXPECT_EQ(bal(BUYER), b0 - 200);                                                       // both refunded
 }
 
 // QU sent to the contract by mistake (a plain transfer, not a procedure call) goes straight back.
@@ -1165,7 +1167,7 @@ TEST(QPIPE, PriceFeedSubscriptionPaysOncePerEpoch)
     EXPECT_TRUE(sub.q.currency2 == id(QPIPE_ID_USDT, 0, 0, 0));
     EXPECT_EQ(h.GetMarketPrice({}).subscriptionId, o.subscriptionId);
     EXPECT_EQ(h.SubscribePriceFeed({}, KEEPER, fee).returnCode, QPIPE_ERR_WRONG_STATE);  // one per epoch
-    EXPECT_EQ(bal(KEEPER), b0 - fee);
+    EXPECT_EQ(bal(KEEPER), b0 - fee - 100);                                // the refused second call keeps the action fee
     h.beginEpoch();                                                                    // subscriptions end with the epoch
     EXPECT_EQ(h.GetMarketPrice({}).subscriptionId, -1);
     // a call with no QU is paid from the fee pool when it can cover it
@@ -1246,7 +1248,7 @@ TEST(QPIPE, MarketPricedTradesNeedAFreshPrice)
     sint64 b0 = bal(BUYER);
     EXPECT_EQ(mktReserve(h, fl.offerId, 0x81, BUYER).returnCode, QPIPE_ERR_PRICE_STALE);
     EXPECT_EQ(mktReserve(h, gd.offerId, 0x81, BUYER).returnCode, QPIPE_ERR_PRICE_STALE);
-    EXPECT_EQ(bal(BUYER), b0);
+    EXPECT_EQ(bal(BUYER), b0 - 200);
     EXPECT_EQ(mktReserve(h, fo.offerId, 0x81, BUYER).returnCode, QPIPE_OK);           // fixed: no feed needed
     h.setMarket(400000);
     EXPECT_EQ(mktReserve(h, fl.offerId, 0x82, BUYER).returnCode, QPIPE_OK);
@@ -1330,7 +1332,7 @@ TEST(QPIPE, MarketPricingSettingsAreValidated)
         sint64 b0 = bal(SELLER);
         auto o = h.CreateOffer(co, SELLER, 10000000000LL);
         EXPECT_EQ(o.returnCode, c.rc) << "case " << n;
-        if (c.rc != QPIPE_OK) EXPECT_EQ(bal(SELLER), b0) << "case " << n;               // refunded
+        if (c.rc != QPIPE_OK) EXPECT_EQ(bal(SELLER), b0 - 100) << "case " << n;               // refunded
     }
     QPIPE::CreateBuyRequest_input br{}; br.rail = QPIPE_RAIL_EVM_LOG; br.buyerAddr = BUYER_EVM; br.priceMode = QPIPE_PRICE_FLOATING;
     br.quWanted = 10000000000ULL; br.minFill = 1000000; br.maxFill = 10000000000ULL; br.windowTicks = 1800; br.tokenMask = (uint16)(1u << 6);
@@ -1414,7 +1416,7 @@ TEST(QPIPE, TestnetTokensCanNeverBeListed)
     EXPECT_TRUE(OI::EvmLogRead::isSupportedChain(t.chainId));                         // the oracle does serve it
     sint64 b0 = bal(SELLER);
     EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_INVALID_INPUT);
-    EXPECT_EQ(bal(SELLER), b0);                                                        // refused and refunded
+    EXPECT_EQ(bal(SELLER), b0 - 100);                                                  // refused: refunded less the action fee
     t.chainId = QPIPE_TESTNET_BASE_SEPOLIA;
     EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_INVALID_INPUT);
     t.chainId = OI::EvmLogRead::ChainId::base;                                         // a mainnet is fine
@@ -1506,7 +1508,7 @@ TEST(QPIPE, CandidateFeeIsVotedWithinBounds)
     QPIPE::RegisterTokenCandidate_input t{}; t.rail = QPIPE_RAIL_EVM_LOG; t.address = evm(0x7a); t.chainId = OI::EvmLogRead::ChainId::base; t.decimals = 6; t.currency = QPIPE_CURRENCY_USD;
     sint64 b0 = bal(SELLER);
     EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE - 1).returnCode, QPIPE_ERR_FEE);
-    EXPECT_EQ(bal(SELLER), b0);                                                        // underpaid: refunded in full
+    EXPECT_EQ(bal(SELLER), b0 - 100);                                                  // underpaid: refunded less the action fee
     uint16 idx = h.propose(SH_A, QPIPE_GOV_CANDIDATE_FEE, 5000000000LL);
     ASSERT_NE(idx, INVALID_PROPOSAL_INDEX);
     ASSERT_TRUE(h.vote(SH_A, idx, 1)); ASSERT_TRUE(h.vote(SH_B, idx, 1)); ASSERT_TRUE(h.vote(SH_C, idx, 1));
@@ -1619,13 +1621,13 @@ TEST(QPIPE, TokenCandidateRegistrationIsValidatedAndImmutable)
     t.decimals = 6; t.address.set(0, 1); EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_INVALID_INPUT);   // not right-aligned
     QPIPE::RegisterTokenCandidate_input dup{}; dup.rail = QPIPE_RAIL_EVM_LOG; dup.address = BASE_USDC; dup.chainId = OI::EvmLogRead::ChainId::base; dup.decimals = 6;
     EXPECT_EQ(h.RegisterTokenCandidate(dup, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_TOKEN);       // already whitelisted
-    EXPECT_EQ(bal(SELLER), before);                                                                          // every failure refunded
+    EXPECT_EQ(bal(SELLER), before - 500);                                                                    // five refusals, 100 QU each
     t.address = evm(0x77);
     sint64 burned = chain().burned;
     auto r = h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE + 7);
     ASSERT_EQ(r.returnCode, QPIPE_OK); EXPECT_EQ(r.candidateId, 1u);
     EXPECT_EQ(chain().burned - burned, QPIPE_DEFAULT_CANDIDATE_FEE);
-    EXPECT_EQ(before - bal(SELLER), QPIPE_DEFAULT_CANDIDATE_FEE);
+    EXPECT_EQ(before - bal(SELLER), QPIPE_DEFAULT_CANDIDATE_FEE + 500);
     EXPECT_EQ(h.RegisterTokenCandidate(t, ATTACKER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_TOKEN);      // same token can't be queued twice
     auto c = h.GetTokenCandidates({});
     EXPECT_EQ(c.candidates.get(0).candidateId, 1u);
@@ -1673,7 +1675,7 @@ TEST(QPIPE, ExpiredCandidateCannotBeActivatedAndSlotsRecycle)
     t.address = evm(0xC0);
     sint64 before = bal(SELLER);
     EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_CAPACITY);
-    EXPECT_EQ(bal(SELLER), before);
+    EXPECT_EQ(bal(SELLER), before - 100);
     for (uint64 e = 0; e <= QPIPE_CANDIDATE_KEEP_EPOCHS; e++) h.endEpoch();          // candidates age out
     uint16 idx = h.propose(SH_A, QPIPE_GOV_ACTIVATE_CANDIDATE, (sint64)firstId);
     ASSERT_TRUE(h.vote(SH_A, idx, 1)); ASSERT_TRUE(h.vote(SH_B, idx, 1));
@@ -1739,7 +1741,7 @@ TEST(QPIPE, PipeDeliversTheAssetInsteadOfQu)
     EXPECT_FALSE(h.resExists(r.reservationId));
     EXPECT_EQ(assetUnits(BUYER, ASSET_ISSUER, ASSET_NAME), expectOut);       // the asset, in the same step
     EXPECT_EQ(assetUnits(MOCK_CONTRACT_ID, ASSET_ISSUER, ASSET_NAME), 0);     // QPipe keeps none of it
-    EXPECT_EQ(bal(BUYER) - b0, 500000 - 2000);                                // only the bond back (minus oracle fees): no QU
+    EXPECT_EQ(bal(BUYER) - b0, 500000 - 2100);                                // only the bond back (minus oracle fees): no QU
     EXPECT_EQ(bal(MOCK_QSWAP_ID) - q0, (sint64)(50000000ULL - fee));          // all the buyer's QU went to QSwap
     EXPECT_EQ(h.GetInfo({}).pendingFees, (sint64)fee);                        // QPipe's own fee unchanged
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), (sint64)(450000000ULL + fee));
@@ -1765,7 +1767,7 @@ TEST(QPIPE, FailedSwapDeliversQuAndNeverCountsAsFees)
         sint64 b0 = bal(BUYER), q0 = bal(MOCK_QSWAP_ID);
         h.settle(BUYER, BUYER_EVM, SELLER_EVM, r.reservationId, r.requiredMicro, 1);
         EXPECT_FALSE(h.resExists(r.reservationId)) << mode;
-        EXPECT_EQ(bal(BUYER) - b0, (sint64)(50000000ULL - fee) + 500000 - 2000) << mode;   // the QU, as without a pipe
+        EXPECT_EQ(bal(BUYER) - b0, (sint64)(50000000ULL - fee) + 500000 - 2100) << mode;   // the QU, as without a pipe
         EXPECT_EQ(assetUnits(BUYER, ASSET_ISSUER, ASSET_NAME), 0) << mode;
         EXPECT_EQ(bal(MOCK_QSWAP_ID), q0) << mode;                                          // QSwap kept nothing
         EXPECT_EQ(h.GetInfo({}).pendingFees, (sint64)fee) << mode;                          // refund not taken as fees
@@ -1785,7 +1787,7 @@ TEST(QPIPE, PipeTargetIsCheckedAtReservation)
     EXPECT_EQ(h.reservePipe(BUYER, BUYER_EVM, off, 50000000ULL, ASSET_ISSUER, ASSET_NAME, 0).returnCode, QPIPE_ERR_SWAP);       // no minimum
     EXPECT_EQ(h.reservePipe(BUYER, BUYER_EVM, off, 50000000ULL, ASSET_ISSUER, ASSET_NAME, -5).returnCode, QPIPE_ERR_SWAP);
     EXPECT_EQ(h.reservePipe(BUYER, BUYER_EVM, off, 10000000ULL, ASSET_ISSUER, ASSET_NAME, 1).returnCode, QPIPE_ERR_SWAP);       // delivers < 10M after fee
-    EXPECT_EQ(bal(BUYER), b0);                                                                                                  // bonds returned
+    EXPECT_EQ(bal(BUYER), b0 - 500);                                                                                                  // bonds returned, less 100 QU per refusal (five)
     chain().qswapInactive = true;
     EXPECT_EQ(h.reservePipe(BUYER, BUYER_EVM, off, 50000000ULL, ASSET_ISSUER, ASSET_NAME, 1).returnCode, QPIPE_ERR_SWAP);       // QSwap unreachable
     chain().qswapInactive = false;
@@ -1819,7 +1821,7 @@ TEST(QPIPE, ReservationNeedsAQuoteThatMeetsTheMinimum)
     chain().qswapFeesError = true;                                         // QSwap's fee table unreadable
     EXPECT_EQ(h.reservePipe(BUYER, BUYER_EVM, off, 50000000ULL, ASSET_ISSUER, ASSET_NAME, 1).returnCode, QPIPE_ERR_SWAP);
     chain().qswapFeesError = false;
-    EXPECT_EQ(bal(BUYER), b0);                                             // every refused reservation refunded in full
+    EXPECT_EQ(bal(BUYER), b0 - 400);                                       // four refusals: all back but 100 QU each
     EXPECT_EQ(h.s->offers.population(), 1);
     QPIPE::Offer o{}; h.s->offers.get(off, o);
     EXPECT_EQ(o.quReserved, 0ULL);                                         // and nothing was locked
@@ -1845,7 +1847,7 @@ TEST(QPIPE, PipedFillNeedsAQuoteThatMeetsTheBuyersRate)
     QPIPE::FillBuyRequest_input f{}; f.sellerAddr = SELLER_EVM; f.requestId = cr.requestId; f.quAmount = 199500000ULL; f.tokenIndex = 0;
     sint64 s0 = bal(SELLER);
     EXPECT_EQ(h.FillBuyRequest(f, SELLER, 200098500).returnCode, QPIPE_ERR_SWAP);
-    EXPECT_EQ(bal(SELLER), s0);                                            // seller refunded in full
+    EXPECT_EQ(bal(SELLER), s0 - 100);                                            // seller refunded in full
     EXPECT_EQ(h.req(cr.requestId).quRemaining, 205000000ULL);              // request untouched
     EXPECT_EQ(h.req(cr.requestId).activeFills, 0ULL);
     EXPECT_EQ(h.s->reservations.population(), 0);
@@ -1893,7 +1895,7 @@ TEST(QPIPE, BuyRequestPipeAppliesToEachFill)
     EXPECT_EQ(h.res(fr2.reservationId).swapAssetName, 0u);
     sint64 b0 = bal(BUYER);
     h.settle(BUYER, BUYER_EVM, SELLER2_EVM, fr2.reservationId, fr2.requiredMicro, 2);
-    EXPECT_EQ(bal(BUYER) - b0, 5500000 + 55000 - 2000);                          // the QU plus the last bond share, minus oracle fees
+    EXPECT_EQ(bal(BUYER) - b0, 5500000 + 55000 - 2100);                          // the QU plus the last bond share, minus oracle fees
     EXPECT_EQ(assetUnits(BUYER, ASSET_ISSUER, ASSET_NAME), poolOut(199500000 - 100));
     EXPECT_EQ(h.GetInfo({}).pendingFees, 615000);
 }
@@ -1928,7 +1930,7 @@ TEST(QPIPE, StrandedAssetIsRecordedAndCanBeRetried)
     h.settle(BUYER, BUYER_EVM, SELLER_EVM, r.reservationId, r.requiredMicro, 1);
     EXPECT_EQ(assetUnits(BUYER, ASSET_ISSUER, ASSET_NAME), 0);
     EXPECT_EQ(assetUnits(MOCK_CONTRACT_ID, ASSET_ISSUER, ASSET_NAME), out);
-    EXPECT_EQ(bal(BUYER) - b0, 100 + 500000 - 2000);                          // the held-back transfer fee comes back as QU
+    EXPECT_EQ(bal(BUYER) - b0, 100 + 500000 - 2100);                          // the held-back transfer fee comes back as QU
     EXPECT_EQ(h.GetInfo({}).pendingFees, (sint64)fee);
     auto st = h.GetStrandedAsset({1});
     ASSERT_TRUE(st.found);
@@ -1947,7 +1949,7 @@ TEST(QPIPE, StrandedAssetIsRecordedAndCanBeRetried)
     EXPECT_EQ(assetUnits(MOCK_CONTRACT_ID, ASSET_ISSUER, ASSET_NAME), 0);
     EXPECT_FALSE(h.GetStrandedAsset({1}).found);
     EXPECT_EQ(h.RetryPipeDelivery({1}, KEEPER, 1000).returnCode, QPIPE_ERR_NOT_FOUND);
-    EXPECT_EQ(bal(KEEPER) - k0, -100);
+    EXPECT_EQ(bal(KEEPER) - k0, -200);                                        // plus the action fee kept on the refused call
     EXPECT_EQ(h.GetInfo({}).pendingFees, (sint64)fee);
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), (sint64)(450000000ULL + fee));
 }
@@ -1974,6 +1976,16 @@ TEST(QPIPE, QswapQuOutsideAPipeStillJoinsTheFeePool)
 #include <deque>
 #include <set>
 #include <sstream>
+
+static bool gov(H& h, uint64 variable, sint64 value)
+{
+    QPIPE::ApplyGovernanceChange_input in{}; in.variable = variable; in.value = value;
+    QPIPE::ApplyGovernanceChange_output out{};
+    QpiCtx q{NULL_ID, 0}; auto* l = (QPIPE::ApplyGovernanceChange_locals*)calloc(1, sizeof(QPIPE::ApplyGovernanceChange_locals));
+    QPIPE::ApplyGovernanceChange(q, h.cs, in, out, *l); free(l);
+    return out.applied;
+}
+static const id FRONTEND = id(88, 8, 8, 8);
 
 struct Fuzz
 {
@@ -2029,6 +2041,13 @@ struct Fuzz
             if (coin(15)) qu = o.quAvailable;   // take the rest
             QPIPE::Reserve_output out;
             if (coin(20)) { out = h.reservePipe(buyers[bi], buyerEvm[bi], off, qu, ASSET_ISSUER, ASSET_NAME, coin(70) ? 1 : (sint64)(qu * 3)); pipes++; }
+            else if (coin(25))
+            {   // through a frontend that takes a fee (sometimes an invalid one)
+                QPIPE::Reserve_input in{}; in.buyerAddr = buyerEvm[bi]; in.offerId = off; in.quAmount = qu; in.tokenIndex = 0;
+                in.frontend = coin(90) ? FRONTEND : NULL_ID; in.frontendFeeBps = r(QPIPE_MAX_FRONTEND_FEE_BPS + 5);
+                sint64 bond = (sint64)(qu / 100); if (bond < 100000) bond = 100000;
+                out = h.Reserve(in, buyers[bi], bond);
+            }
             else out = h.reserve(buyers[bi], buyerEvm[bi], off, qu, (uint8)(coin(60) ? 0 : (coin(50) ? 2 : 1)), coin(10) ? 1 : -1);
             note("Reserve b" + std::to_string(bi) + " offer " + std::to_string(off) + " qu " + std::to_string(qu) + " -> rc " + std::to_string(out.returnCode));
             break; }
@@ -2050,7 +2069,8 @@ struct Fuzz
             int si = (int)r(4); uint64 qu = coin(70) && b.quRemaining ? 1 + r(b.quRemaining) : amount();
             if (coin(15)) qu = b.quRemaining;
             QPIPE::FillBuyRequest_input f{}; f.sellerAddr = sellerEvm[si]; f.requestId = rq; f.quAmount = qu; f.tokenIndex = 0;
-            sint64 pay = (sint64)(qu + qu * 30 / 10000) + (coin(20) ? (sint64)r(5000) - 2500 : 0);
+            if (coin(30)) { f.frontend = FRONTEND; f.frontendFeeBps = r(QPIPE_MAX_FRONTEND_FEE_BPS + 1); }
+            sint64 pay = (sint64)(qu + qu * 30 / 10000 + qu * f.frontendFeeBps / 10000) + (coin(20) ? (sint64)r(5000) - 2500 : 0);
             auto o = h.FillBuyRequest(f, sellers[si], pay < 0 ? 0 : pay);
             note("Fill s" + std::to_string(si) + " req " + std::to_string(rq) + " qu " + std::to_string(qu) + " -> rc " + std::to_string(o.returnCode));
             break; }
@@ -2092,8 +2112,8 @@ struct Fuzz
             {
                 if (wasSettled) fail("a payment settled twice (txn " + std::to_string(txn) + ")");
                 if (kind >= 6) fail("a wrong payment or failed oracle answer settled (kind " + std::to_string(kind) + ")");
-                if (res.swapAssetName == 0 && bal(res.buyer) - buyer0 != (sint64)(res.quLocked - res.fee + res.bond))
-                    fail("buyer received " + std::to_string(bal(res.buyer) - buyer0) + " QU, expected " + std::to_string(res.quLocked - res.fee + res.bond));
+                if (res.swapAssetName == 0 && bal(res.buyer) - buyer0 != (sint64)(res.quLocked - res.fee - res.frontendFee + res.bond))
+                    fail("buyer received " + std::to_string(bal(res.buyer) - buyer0) + " QU, expected " + std::to_string(res.quLocked - res.fee - res.frontendFee + res.bond));
                 settledTxns.push_back(txn); settledKeys.insert({txn, t.chainId}); nonceOfTxn[txn] = res.authNonce; settles++;
             }
             else if (wasSettled) replaysBlocked++;
@@ -2140,12 +2160,19 @@ struct Fuzz
                 break;
             }
             if (o.returnCode != QPIPE_OK || h.s->totalTrades != trades0 + 1 || h.s->reservations.contains(rid)) fail("seller confirmation did not settle");
-            if (res.swapAssetName == 0 && who != res.buyer && bal(res.buyer) - buyer0 != (sint64)(res.quLocked - res.fee + res.bond))
+            if (res.swapAssetName == 0 && who != res.buyer && bal(res.buyer) - buyer0 != (sint64)(res.quLocked - res.fee - res.frontendFee + res.bond))
                 fail("confirmed buyer received the wrong QU");
             pending.erase(rid); confirms++;
             break; }
         case 15: {   // epoch change: fees burned and paid out, old records pruned, feed dropped; or a stranded retry
-            if (coin(30)) { h.endEpoch(); h.beginEpoch(); note("epoch"); }
+            if (coin(30))
+            {
+                if (coin(30)) { bool a = gov(h, QPIPE_GOV_ACTION_FEE, (sint64)r(3000)); note(std::string("gov actionFee ") + (a ? "applied" : "rejected")); }
+                if (coin(30)) { bool a = gov(h, QPIPE_GOV_BOND_BURN_PERCENT, (sint64)r(60)); note(std::string("gov bondBurn ") + (a ? "applied" : "rejected")); }
+                if (coin(30)) { bool a = gov(h, QPIPE_GOV_RESERVE_TARGET, coin(50) ? 0 : (sint64)r(1000000000000LL)); note(std::string("gov reserveTarget ") + (a ? "applied" : "rejected")); }
+                if (coin(20)) chain().selfReserve = (sint64)r(2000000000ULL);
+                h.endEpoch(); h.beginEpoch(); note("epoch");
+            }
             else { uint64 sid = pick(keys(h.s->stranded)); if (sid) { auto o = h.RetryPipeDelivery({sid}, KEEPER, (sint64)r(300)); note("retry stranded -> rc " + std::to_string(o.returnCode)); } }
             break; }
         }
@@ -2496,7 +2523,7 @@ TEST(QPIPE, RouterCandidateValidation)
     t.proof = QPIPE_PROOF_COUNT; t.router.setAll(0);
     EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_INVALID_INPUT);   // unknown proof kind, no router either
     t.router = evm(0xA2);
-    EXPECT_EQ(bal(SELLER), before);                                                                                  // all refunded
+    EXPECT_EQ(bal(SELLER), before - 600);                                                                                  // all refunded
     t.proof = QPIPE_PROOF_ROUTER;
     auto r = h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE);
     ASSERT_EQ(r.returnCode, QPIPE_OK);
@@ -2529,16 +2556,16 @@ TEST(QPIPE, SellerConfirmsWithoutProof)
     sint64 b0 = bal(BUYER), a0 = bal(ATTACKER);
     EXPECT_EQ(h.confirm(BUYER, r.reservationId, 5).returnCode, QPIPE_ERR_NOT_AUTHORIZED);     // not the buyer
     EXPECT_EQ(h.confirm(ATTACKER, r.reservationId, 7).returnCode, QPIPE_ERR_NOT_AUTHORIZED);  // nor anyone else
-    EXPECT_EQ(bal(BUYER), b0); EXPECT_EQ(bal(ATTACKER), a0);                                  // rewards refunded
+    EXPECT_EQ(bal(BUYER), b0 - 5); EXPECT_EQ(bal(ATTACKER), a0 - 7);                          // under the action fee: all kept
     EXPECT_EQ(h.confirm(SELLER, 999999).returnCode, QPIPE_ERR_NOT_FOUND);
     EXPECT_TRUE(h.resExists(r.reservationId));
 
     sint64 s0 = bal(SELLER);
     EXPECT_EQ(h.confirm(SELLER, r.reservationId, 3).returnCode, QPIPE_OK);
-    EXPECT_EQ(bal(SELLER), s0);                                                              // reward back, nothing else
+    EXPECT_EQ(bal(SELLER), s0 - 3);                                                          // the 3 QU sent counts toward the action fee
     EXPECT_FALSE(h.resExists(r.reservationId));
     uint64 fee = 50000000ULL * 30 / 10000;
-    EXPECT_EQ(bal(BUYER) - b0, (sint64)(50000000ULL - fee + 500000));                        // as if proven
+    EXPECT_EQ(bal(BUYER) - b0, (sint64)(50000000ULL - fee + 500000) - 5);                    // as if proven (less the 5 QU it sent above)
     EXPECT_EQ(h.GetInfo({}).pendingFees, (sint64)fee);
     EXPECT_EQ(h.GetInfo({}).totalTrades, 1u);
     EXPECT_EQ(h.GetOffer({off}).offer.quReserved, 0u);
@@ -2615,4 +2642,279 @@ TEST(QPIPE, SellerConfirmsPipedReservation)
     EXPECT_FALSE(h.resExists(r.reservationId));
     EXPECT_EQ(assetUnits(BUYER, ASSET_ISSUER, ASSET_NAME), expectOut);
     EXPECT_EQ(bal(MOCK_CONTRACT_ID), (sint64)(450000000ULL + fee));
+}
+
+// ============================================================ frontend fee, action fee, reserve target, exhaustion
+
+
+// An offer taker's frontend is paid on settlement only, out of the QU the buyer receives.
+TEST(QPIPE, FrontendFeeOnOfferIsPaidOnSettlementOnly)
+{
+    H h; h.setupTokens();
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reserve_input in{}; in.buyerAddr = BUYER_EVM; in.offerId = off; in.quAmount = 50000000ULL; in.tokenIndex = 0;
+    in.frontend = FRONTEND; in.frontendFeeBps = 50;
+    auto r = h.Reserve(in, BUYER, 500000); ASSERT_EQ(r.returnCode, QPIPE_OK);
+    EXPECT_EQ(h.res(r.reservationId).frontendFee, 250000u);
+    sint64 b0 = bal(BUYER);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r.reservationId, r.requiredMicro, 1);
+    EXPECT_EQ(bal(FRONTEND), 250000);                                               // 0.5% of 50M
+    EXPECT_EQ(bal(BUYER) - b0, 50000000 - 150000 - 250000 + 500000 - 2100);         // QU less both fees, bond back
+    EXPECT_EQ(h.GetInfo({}).totalFrontendFees, 250000);
+    EXPECT_EQ(h.GetInfo({}).pendingFees, 150000);                                   // the contract's own fee is unchanged
+
+    // an unpaid reservation pays the frontend nothing
+    auto r2 = h.Reserve(in, BUYER, 500000); ASSERT_EQ(r2.returnCode, QPIPE_OK);
+    chain().tick += 1801;
+    EXPECT_EQ(h.ExpireReservation({r2.reservationId}, KEEPER).returnCode, QPIPE_OK);
+    EXPECT_EQ(bal(FRONTEND), 250000);
+    EXPECT_EQ(h.GetOffer({off}).offer.quAvailable, 450000000u);                     // all QU back in the offer
+}
+
+// A filling seller pays its frontend's fee on top, like the taker fee; the buyer still gets the whole fill.
+TEST(QPIPE, FrontendFeeOnFillIsPaidBySellerOnTop)
+{
+    H h; h.setupTokens();
+    QPIPE::CreateBuyRequest_input in{}; in.rail = QPIPE_RAIL_EVM_LOG; in.buyerAddr = BUYER_EVM; in.price = 742000; in.quWanted = 100000000ULL;
+    in.minFill = 10000000ULL; in.maxFill = 100000000ULL; in.windowTicks = 1800; in.tokenMask = 1;
+    auto cr = h.CreateBuyRequest(in, BUYER, 1000000); ASSERT_EQ(cr.returnCode, QPIPE_OK);
+    QPIPE::FillBuyRequest_input f{}; f.sellerAddr = SELLER_EVM; f.requestId = cr.requestId; f.quAmount = 100000000ULL;
+    f.frontend = FRONTEND; f.frontendFeeBps = 50;
+    sint64 s0 = bal(SELLER);
+    EXPECT_EQ(h.FillBuyRequest(f, SELLER, 100300000).returnCode, QPIPE_ERR_FEE);           // the frontend fee is missing
+    EXPECT_EQ(bal(SELLER), s0 - 100);
+    auto fr = h.FillBuyRequest(f, SELLER, 100800000); ASSERT_EQ(fr.returnCode, QPIPE_OK);
+    sint64 b0 = bal(BUYER);
+    EXPECT_EQ(h.confirm(SELLER, fr.reservationId).returnCode, QPIPE_OK);
+    EXPECT_EQ(bal(FRONTEND), 500000);
+    EXPECT_EQ(bal(BUYER) - b0, 100000000 + 1000000);
+    EXPECT_EQ(bal(MOCK_CONTRACT_ID), 300000);                                                // only the taker fee stays
+}
+
+TEST(QPIPE, FrontendFeeIsCappedAndNeedsAPayee)
+{
+    H h; h.setupTokens();
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reserve_input in{}; in.buyerAddr = BUYER_EVM; in.offerId = off; in.quAmount = 50000000ULL;
+    in.frontend = FRONTEND; in.frontendFeeBps = QPIPE_MAX_FRONTEND_FEE_BPS + 1;
+    EXPECT_EQ(h.Reserve(in, BUYER, 500000).returnCode, QPIPE_ERR_INVALID_INPUT);
+    in.frontend = NULL_ID; in.frontendFeeBps = 10;
+    EXPECT_EQ(h.Reserve(in, BUYER, 500000).returnCode, QPIPE_ERR_INVALID_INPUT);            // a rate with nobody to pay
+    in.frontend = FRONTEND; in.frontendFeeBps = 0;
+    EXPECT_EQ(h.Reserve(in, BUYER, 500000).returnCode, QPIPE_OK);                           // a named frontend that charges nothing
+    // no vote can raise the cap: it isn't a governance variable
+    EXPECT_FALSE(gov(h, QPIPE_GOV_VARIABLE_COUNT, 100));
+}
+
+// The frontend fee counts when checking that a piped trade still delivers the pipe minimum.
+TEST(QPIPE, FrontendFeeCountsAgainstThePipeMinimum)
+{
+    H h; h.setupTokens();
+    chain().pools.push_back({ASSET_ISSUER, ASSET_NAME, 2000000});
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reserve_input in{}; in.buyerAddr = BUYER_EVM; in.offerId = off; in.quAmount = 10040000ULL;   // 10,009,880 after the taker fee
+    in.swapAssetIssuer = ASSET_ISSUER; in.swapAssetName = ASSET_NAME; in.swapMinOut = 1;
+    in.frontend = FRONTEND; in.frontendFeeBps = 50;                                                       // ...9,959,680 after both
+    EXPECT_EQ(h.Reserve(in, BUYER, 100400).returnCode, QPIPE_ERR_SWAP);
+    in.frontendFeeBps = 0;
+    EXPECT_EQ(h.Reserve(in, BUYER, 100400).returnCode, QPIPE_OK);
+}
+
+// Refusals, cancels and proofs pay a small voted fee into the execution fee reserve.
+TEST(QPIPE, ActionFeeIsVotedWithinBoundsAndBurned)
+{
+    H h; h.setupTokens();
+    EXPECT_FALSE(gov(h, QPIPE_GOV_ACTION_FEE, (sint64)QPIPE_MAX_ACTION_FEE + 1));
+    EXPECT_TRUE(gov(h, QPIPE_GOV_ACTION_FEE, 1000));
+    sint64 reserve0 = chain().selfReserve;
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    sint64 s0 = bal(SELLER);
+    EXPECT_EQ(h.CancelOffer({off}, SELLER).returnCode, QPIPE_OK);                    // nothing sent: taken from the QU returned
+    EXPECT_EQ(bal(SELLER) - s0, 500000000 - 1000);
+    EXPECT_EQ(h.GetInfo({}).totalActionFees, 1000);
+    EXPECT_EQ(chain().selfReserve - reserve0, 1000);                                 // burned into the reserve
+    off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    s0 = bal(SELLER);
+    EXPECT_EQ(h.CancelOffer({off}, SELLER, 5000).returnCode, QPIPE_OK);              // sent more: the rest comes back
+    EXPECT_EQ(bal(SELLER) - s0, 500000000 - 1000);
+    sint64 a0 = bal(ATTACKER);
+    EXPECT_EQ(h.CancelOffer({off}, ATTACKER, 400).returnCode, QPIPE_ERR_NOT_FOUND);  // under the fee: all kept
+    EXPECT_EQ(bal(ATTACKER), a0 - 400);
+    EXPECT_EQ(h.CancelOffer({off}, ATTACKER).returnCode, QPIPE_ERR_NOT_FOUND);       // nothing sent, nothing to keep
+    EXPECT_EQ(bal(ATTACKER), a0 - 400);
+    EXPECT_TRUE(gov(h, QPIPE_GOV_ACTION_FEE, 0));                                    // the vote can turn it off
+    off = h.offer(SELLER, SELLER_EVM, 1000000ULL);
+    s0 = bal(SELLER);
+    EXPECT_EQ(h.CancelOffer({off}, SELLER).returnCode, QPIPE_OK);
+    EXPECT_EQ(bal(SELLER) - s0, 1000000);
+}
+
+// Below the reserve target, END_EPOCH burns as much of the fees as needed (up to all of them) before dividends.
+TEST(QPIPE, ReserveTargetBurnsMoreWhileTheReserveIsLow)
+{
+    H h; h.setupTokens();
+    EXPECT_FALSE(gov(h, QPIPE_GOV_RESERVE_TARGET, (sint64)QPIPE_MAX_RESERVE_TARGET + 1));
+    uint64 off = h.offer(SELLER, SELLER_EVM, 5000000000ULL);
+    auto r = h.reserve(BUYER, BUYER_EVM, off, 500000000ULL); ASSERT_EQ(r.returnCode, QPIPE_OK);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r.reservationId, r.requiredMicro, 1);     // 1.5M QU in fees
+    chain().selfReserve = 0;
+    h.endEpoch();
+    auto info = h.GetInfo({});
+    EXPECT_EQ(info.totalBurned - info.totalActionFees, 1500000);                     // all of it, far below the target
+    EXPECT_EQ(info.totalDividends, 0);
+    EXPECT_EQ(info.feeReserve, 1500000);                                             // the reserve now holds it
+
+    auto r2 = h.reserve(BUYER, BUYER_EVM, off, 500000000ULL); ASSERT_EQ(r2.returnCode, QPIPE_OK);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r2.reservationId, r2.requiredMicro, 2);
+    chain().selfReserve = (sint64)QPIPE_DEFAULT_RESERVE_TARGET - 500000;            // 500k short: more than 20% (300k)
+    sint64 burned0 = h.GetInfo({}).totalBurned - h.GetInfo({}).totalActionFees;
+    h.endEpoch();
+    info = h.GetInfo({});
+    EXPECT_EQ(info.totalBurned - info.totalActionFees - burned0, 500000);
+    chain().selfReserve = (sint64)QPIPE_DEFAULT_RESERVE_TARGET * 2;                  // above target: the usual 20%
+    auto r3 = h.reserve(BUYER, BUYER_EVM, off, 500000000ULL); ASSERT_EQ(r3.returnCode, QPIPE_OK);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r3.reservationId, r3.requiredMicro, 3);
+    burned0 = h.GetInfo({}).totalBurned - h.GetInfo({}).totalActionFees;
+    sint64 pending = h.GetInfo({}).pendingFees;                                      // 1.5M plus last epoch's dividend remainder
+    h.endEpoch();
+    info = h.GetInfo({});
+    EXPECT_EQ(info.totalBurned - info.totalActionFees - burned0, pending * 20 / 100);
+}
+
+TEST(QPIPE, BondBurnShareIsVotedWithinBounds)
+{
+    H h;
+    EXPECT_FALSE(gov(h, QPIPE_GOV_BOND_BURN_PERCENT, (sint64)QPIPE_MIN_BOND_BURN_PERCENT - 1));   // self-dealing must cost something
+    EXPECT_FALSE(gov(h, QPIPE_GOV_BOND_BURN_PERCENT, (sint64)QPIPE_MAX_BOND_BURN_PERCENT + 1));
+    EXPECT_TRUE(gov(h, QPIPE_GOV_BOND_BURN_PERCENT, 50));
+    EXPECT_TRUE(gov(h, QPIPE_GOV_KEEPER_PERCENT, 50));                                // 50 + 50 = the whole bond: allowed
+    EXPECT_EQ(h.GetInfo({}).params.bondBurnPercent, 50u);
+}
+
+// Occupying reservation slots by reserving your own offer (from a second identity; the seller's own is refused)
+// and letting it lapse costs a quarter of every bond, even when you also run the keeper.
+TEST(QPIPE, SelfDealingReservationsBurnPartOfTheBond)
+{
+    H h; h.setupTokens();
+    uint64 off = h.offer(SELLER, SELLER_EVM, 5000000000ULL);
+    EXPECT_EQ(h.reserve(SELLER, BUYER_EVM, off, 10000000ULL).returnCode, QPIPE_ERR_INVALID_INPUT);
+    sint64 s0 = bal(SELLER) + bal(SELLER2);                                               // one person, two identities
+    for (int i = 0; i < 10; i++)
+    {
+        auto r = h.reserve(SELLER2, evm((uint8)(0x80 + i)), off, 10000000ULL); ASSERT_EQ(r.returnCode, QPIPE_OK);   // bond 100,000
+    }
+    chain().tick += 1801;
+    for (uint64 id = 1; id <= 10; id++) EXPECT_EQ(h.ExpireReservation({id}, SELLER2).returnCode, QPIPE_OK);   // keeper share back to themselves
+    EXPECT_EQ(s0 - (bal(SELLER) + bal(SELLER2)), 10 * 25000);                           // 25% of each bond burned
+    EXPECT_EQ(h.GetInfo({}).totalBondsBurned, 250000);
+}
+
+// Exhaustion: a full used-payments table never turns a valid payment into a buyer failure.
+TEST(QPIPE, UsedPaymentsTableFullStillSettlesValidPayments)
+{
+    H h; h.setupTokens();
+    for (uint64 i = 0; i < QPIPE_MAX_USED_PAYMENTS; i++)
+        if (h.s->usedPayments.set(id(i + 1, 9, 9, 9), (uint16)chain().epoch) == NULL_INDEX) break;
+    ASSERT_GE(h.s->usedPayments.population(), QPIPE_MAX_USED_PAYMENTS - 1);
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    auto r = h.reserve(BUYER, BUYER_EVM, off, 50000000ULL); ASSERT_EQ(r.returnCode, QPIPE_OK);
+    sint64 b0 = bal(BUYER);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r.reservationId, r.requiredMicro, 1);
+    EXPECT_FALSE(h.resExists(r.reservationId));
+    EXPECT_EQ(bal(BUYER) - b0, 50000000 - 150000 + 500000 - 2100);
+    // and the same payment still can't settle another reservation: its proof names the first one
+    auto r2 = h.reserve(BUYER, BUYER_EVM, off, 50000000ULL); ASSERT_EQ(r2.returnCode, QPIPE_OK);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r2.reservationId, r.requiredMicro, 1);
+    EXPECT_TRUE(h.resExists(r2.reservationId));
+    // old records are pruned at the epoch end once the table is half full
+    for (int e = 0; e < (int)QPIPE_USED_PAYMENT_KEEP_EPOCHS + 2; e++) h.endEpoch();
+    EXPECT_LT(h.s->usedPayments.population(), QPIPE_MAX_USED_PAYMENTS / 2);
+}
+
+// Exhaustion: with no room to record a stranded asset, the pipe isn't attempted and the buyer gets QU.
+TEST(QPIPE, StrandedTableFullDeliversQuInstead)
+{
+    H h; h.setupTokens();
+    chain().pools.push_back({ASSET_ISSUER, ASSET_NAME, 2000000});
+    QPIPE::StrandedAsset st{}; st.owner = KEEPER; st.assetIssuer = ASSET_ISSUER; st.assetName = ASSET_NAME; st.amount = 1;
+    for (uint64 i = 1; i <= QPIPE_MAX_STRANDED; i++) if (h.s->stranded.set(1000 + i, st) == NULL_INDEX) break;
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    auto r = h.reservePipe(BUYER, BUYER_EVM, off, 50000000ULL, ASSET_ISSUER, ASSET_NAME, 1); ASSERT_EQ(r.returnCode, QPIPE_OK);
+    chain().qswapMoveFailsTimes = 5;                                      // would strand, if it were tried
+    sint64 b0 = bal(BUYER);
+    h.settle(BUYER, BUYER_EVM, SELLER_EVM, r.reservationId, r.requiredMicro, 1);
+    EXPECT_EQ(assetUnits(BUYER, ASSET_ISSUER, ASSET_NAME), 0);
+    EXPECT_EQ(assetUnits(MOCK_CONTRACT_ID, ASSET_ISSUER, ASSET_NAME), 0);   // nothing bought, nothing lost
+    EXPECT_EQ(bal(BUYER) - b0, 50000000 - 150000 + 500000 - 2100);
+}
+
+// Exhaustion: a full offer table evicts its smallest idle offer for a larger one; reserved offers are never evicted.
+TEST(QPIPE, OfferTableFullEvictsTheSmallestIdleOffer)
+{
+    H h; h.setupTokens();
+    uint64 first = h.offer(ATTACKER, ATTACKER_EVM, 1000000ULL);
+    auto r = h.reserve(BUYER, BUYER_EVM, first, 1000000ULL); ASSERT_EQ(r.returnCode, QPIPE_OK);   // the smallest, but reserved
+    for (uint64 i = 1; i < QPIPE_MAX_OFFERS; i++) h.offer(ATTACKER, ATTACKER_EVM, 1000000ULL + i);
+    ASSERT_EQ(h.s->offers.population(), QPIPE_MAX_OFFERS);
+    sint64 a0 = bal(ATTACKER), s0 = bal(SELLER);
+    QPIPE::CreateOffer_input in{}; in.rail = QPIPE_RAIL_EVM_LOG; in.sellerAddr = SELLER_EVM; in.price = 740000; in.minFill = 1000000; in.maxFill = 100000000000ULL; in.windowTicks = 1800; in.tokenMask = 3;
+    EXPECT_EQ(h.CreateOffer(in, SELLER, 1000000).returnCode, QPIPE_ERR_CAPACITY);          // not larger than the smallest idle one
+    EXPECT_EQ(bal(SELLER), s0 - 100);
+    auto o = h.CreateOffer(in, SELLER, 500000000); ASSERT_EQ(o.returnCode, QPIPE_OK);
+    EXPECT_EQ(bal(ATTACKER) - a0, 1000001);                                                // the evicted offer's QU, in full
+    EXPECT_FALSE(h.GetOffer({first + 1}).found);
+    EXPECT_TRUE(h.GetOffer({first}).found);                                                // reserved: kept
+    EXPECT_EQ(h.GetInfo({}).totalEvicted, 1u);
+    EXPECT_EQ(h.s->offers.population(), QPIPE_MAX_OFFERS);
+}
+
+// Exhaustion: a full request table evicts the idle request with the smallest bond for one with a larger bond.
+TEST(QPIPE, RequestTableFullEvictsTheSmallestIdleRequest)
+{
+    H h; h.setupTokens();
+    QPIPE::CreateBuyRequest_input in{}; in.rail = QPIPE_RAIL_EVM_LOG; in.buyerAddr = ATTACKER_EVM; in.price = 742000; in.quWanted = 10000000ULL;
+    in.minFill = 10000000ULL; in.maxFill = 10000000ULL; in.windowTicks = 1800; in.tokenMask = 1;
+    for (uint64 i = 0; i < QPIPE_MAX_REQUESTS; i++) ASSERT_EQ(h.CreateBuyRequest(in, ATTACKER, 100000).returnCode, QPIPE_OK);   // minimum bond each
+    sint64 a0 = bal(ATTACKER), b0 = bal(BUYER);
+    in.buyerAddr = BUYER_EVM;
+    EXPECT_EQ(h.CreateBuyRequest(in, BUYER, 100000).returnCode, QPIPE_ERR_CAPACITY);       // same bond: no eviction
+    EXPECT_EQ(bal(BUYER), b0 - 100);
+    in.quWanted = 100000000ULL; in.maxFill = 100000000ULL;
+    auto cr = h.CreateBuyRequest(in, BUYER, 1000000); ASSERT_EQ(cr.returnCode, QPIPE_OK);
+    EXPECT_EQ(bal(ATTACKER) - a0, 100000);                                                 // its bond back, in full
+    EXPECT_EQ(h.GetInfo({}).totalEvicted, 1u);
+}
+
+// Exhaustion: a full reservation table refuses new reservations (less the action fee) and recovers as they close.
+TEST(QPIPE, ReservationTableFullRefusesUntilOneCloses)
+{
+    H h; h.setupTokens();
+    uint64 off = h.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reservation dummy{}; dummy.status = QPIPE_RES_RESERVED;
+    for (uint64 i = 0; i < QPIPE_MAX_RESERVATIONS; i++) if (h.s->reservations.set(1000000 + i, dummy) == NULL_INDEX) break;
+    sint64 b0 = bal(BUYER);
+    EXPECT_EQ(h.reserve(BUYER, BUYER_EVM, off, 50000000ULL).returnCode, QPIPE_ERR_CAPACITY);
+    EXPECT_EQ(bal(BUYER), b0 - 100);
+    h.s->reservations.removeByKey(1000000);
+    EXPECT_EQ(h.reserve(BUYER, BUYER_EVM, off, 50000000ULL).returnCode, QPIPE_OK);
+}
+
+// Exhaustion: candidate slots cost 1B QU each and recycle after they lapse.
+TEST(QPIPE, CandidateSlotsAreBoundedAndExpensive)
+{
+    H h;
+    for (uint64 i = 0; i < QPIPE_MAX_CANDIDATES; i++)
+    {
+        QPIPE::RegisterTokenCandidate_input t{}; t.address = evm((uint8)(0x90 + i)); t.chainId = OI::EvmLogRead::ChainId::arbitrum;
+        t.decimals = 6; t.rail = QPIPE_RAIL_EVM_LOG; t.proof = QPIPE_PROOF_EIP3009;
+        ASSERT_EQ(h.RegisterTokenCandidate(t, ATTACKER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_OK);
+    }
+    QPIPE::RegisterTokenCandidate_input t{}; t.address = evm(0xEE); t.chainId = OI::EvmLogRead::ChainId::arbitrum;
+    t.decimals = 6; t.rail = QPIPE_RAIL_EVM_LOG; t.proof = QPIPE_PROOF_EIP3009;
+    sint64 s0 = bal(SELLER);
+    EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_ERR_CAPACITY);
+    EXPECT_EQ(bal(SELLER), s0 - 100);
+    EXPECT_GE(chain().burned, (sint64)(QPIPE_MAX_CANDIDATES * QPIPE_DEFAULT_CANDIDATE_FEE));   // filling them burned 16B QU
+    for (uint64 e = 0; e <= QPIPE_CANDIDATE_KEEP_EPOCHS; e++) h.endEpoch();
+    EXPECT_EQ(h.RegisterTokenCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, QPIPE_OK);
 }

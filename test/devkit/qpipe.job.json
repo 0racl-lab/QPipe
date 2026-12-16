@@ -10,12 +10,12 @@
     {
       "role": "contract",
       "file": "QPipe.h",
-      "sha256": "f0852c0686e8dd7d956780341cfd67aeb4e6312a4fb9c331d3a40c44124f84cc"
+      "sha256": "d49b700d8837cd56cdbbf5fbbc4ef5307f957a4d4e2370eee6b81fe4424540d2"
     },
     {
       "role": "test",
       "file": "test/devkit/contract_qpipe.cpp",
-      "sha256": "a21fad28801d09cd2756c832e3fbb2d447c9265605442ae11e3d914d96e7377a"
+      "sha256": "2aa35332a3f38dff32cdbdeb8fe2a8212b9106c275f1af063f61ff04a2a53f72"
     }
   ],
   "isolateTests": true

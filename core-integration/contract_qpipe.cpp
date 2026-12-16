@@ -22,11 +22,12 @@ static const id SH_A(5001, 1, 1, 1);
 static const id SH_B(5002, 2, 2, 2);
 static const id SH_C(5003, 3, 3, 3);
 static const id LATECOMER(5004, 4, 4, 4);
+static const id FRONTEND(6001, 1, 1, 1);
 static const id ASSET_ISSUER(6001, 1, 1, 1);
 
 static const sint64 START_BALANCE = 10000000000000LL;
 static const sint64 ORACLE_FEE = 1000;
-static const sint64 PROOF_FEE = 2 * ORACLE_FEE;      // two log queries per proof
+static const sint64 PROOF_FEE = 2 * ORACLE_FEE + (sint64)QPIPE_DEFAULT_ACTION_FEE;   // two log queries per proof, plus the action fee
 
 // ------------------------------------------------------------------ byte helpers
 
@@ -972,7 +973,7 @@ TEST(ContractQPipe, ReplayAndHijackBlocked)
     EXPECT_NE(r2.requiredMicro, r.requiredMicro);                              // different tag
     const sint64 buyer0 = qpipe.balance(BUYER);
     EXPECT_EQ((int)qpipe.submit(BUYER, r2.reservationId, 42).returnCode, (int)QPIPE_ERR_PAYMENT_USED);
-    EXPECT_EQ(qpipe.balance(BUYER), buyer0);                                   // fee refunded
+    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 100);                             // refunded less the action fee
     // only the buyer may submit proof
     EXPECT_EQ((int)qpipe.submit(ATTACKER, r2.reservationId, 43).returnCode, (int)QPIPE_ERR_NOT_AUTHORIZED);
 }
@@ -990,7 +991,7 @@ TEST(ContractQPipe, ExpiryPaysSellerAndKeeper)
     const sint64 seller0 = qpipe.balance(SELLER), keeper0 = qpipe.balance(KEEPER);
     EXPECT_EQ((int)qpipe.expire(r.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
     EXPECT_EQ(qpipe.balance(KEEPER) - keeper0, 50000LL);
-    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 450000LL);
+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 325000LL);                                      // 65%: keeper 10%, 25% burned
     EXPECT_EQ(qpipe.getOffer(offerId).offer.quAvailable, 500000000ULL);        // QU back in the offer
     EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
     EXPECT_EQ(qpipe.contractBalance(), 500000000LL);
@@ -1058,7 +1059,7 @@ TEST(ContractQPipe, BuyRequestFlow)
 
     const sint64 buyer1 = qpipe.balance(BUYER);
     EXPECT_EQ((int)qpipe.cancelBuyRequest(cr.requestId, BUYER).returnCode, (int)QPIPE_OK);
-    EXPECT_EQ(qpipe.balance(BUYER) - buyer1, 800000LL);                        // remaining bond back
+    EXPECT_EQ(qpipe.balance(BUYER) - buyer1, 800000LL - 100);                  // remaining bond back, less the action fee
     EXPECT_FALSE(qpipe.getBuyRequest(cr.requestId).found);
     EXPECT_EQ(qpipe.contractBalance(), 360000LL);
 }
@@ -1081,7 +1082,7 @@ TEST(ContractQPipe, BuyRequestUnpaidFill)
     ASSERT_EQ((int)fr.returnCode, (int)QPIPE_OK);
     system.tick += 1801;
     EXPECT_EQ((int)qpipe.expire(fr.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
-    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 900000LL);                      // QU and fee back, plus 90% of the bond
+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 650000LL);                      // QU and fee back, plus 65% of the bond (25% burned)
     EXPECT_EQ(qpipe.balance(KEEPER) - keeper0, 100000LL);
     EXPECT_EQ(qpipe.contractBalance(), 0LL);
 }
@@ -1096,7 +1097,7 @@ TEST(ContractQPipe, CancelOfferWhileReserved)
     const sint64 seller0 = qpipe.balance(SELLER);
     EXPECT_EQ((int)qpipe.cancelOffer(offerId, BUYER).returnCode, (int)QPIPE_ERR_NOT_AUTHORIZED);
     EXPECT_EQ((int)qpipe.cancelOffer(offerId, SELLER).returnCode, (int)QPIPE_OK);
-    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 420000000LL);
+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 420000000LL - 100);
     EXPECT_EQ((int)qpipe.reserve(KEEPER, SELLER2_EVM, offerId, 10000000ULL).returnCode, (int)QPIPE_ERR_CLOSED);
 
     // one settles, one expires: the expired QU goes straight back to the seller
@@ -1105,7 +1106,7 @@ TEST(ContractQPipe, CancelOfferWhileReserved)
     system.tick += 1801;
     const sint64 seller1 = qpipe.balance(SELLER);
     EXPECT_EQ((int)qpipe.expire(r2.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
-    EXPECT_EQ(qpipe.balance(SELLER) - seller1, 30000000LL + 270000);
+    EXPECT_EQ(qpipe.balance(SELLER) - seller1, 30000000LL + 195000);
     EXPECT_FALSE(qpipe.getOffer(offerId).found);                               // fully wound down
     EXPECT_EQ(qpipe.contractBalance(), qpipe.getInfo().pendingFees);
 }
@@ -1145,7 +1146,7 @@ TEST(ContractQPipe, OfferRemainderStillPaysTheMinimum)
     EXPECT_EQ((int)qpipe.reserve(ATTACKER, ATTACKER_EVM, oo.offerId, 100000ULL).returnCode, (int)QPIPE_ERR_LIMITS);
     const sint64 seller0 = qpipe.balance(SELLER);
     EXPECT_EQ((int)qpipe.cancelOffer(oo.offerId, SELLER).returnCode, (int)QPIPE_OK);
-    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 100000LL);
+    EXPECT_EQ(qpipe.balance(SELLER) - seller0, 100000LL - 100);
 }
 
 TEST(ContractQPipe, Limits)
@@ -1163,7 +1164,7 @@ TEST(ContractQPipe, Limits)
     EXPECT_EQ((int)qpipe.createOffer(in, SELLER, 500000000).returnCode, (int)QPIPE_ERR_INVALID_INPUT);
     in.windowTicks = 1800; in.price = 50000;
     EXPECT_EQ((int)qpipe.createOffer(in, SELLER, 500000000).returnCode, (int)QPIPE_ERR_LIMITS);          // min fill pays < 0.10
-    EXPECT_EQ(qpipe.balance(SELLER), seller0);                                                          // every failure refunded
+    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 500);                                                    // five refusals, 100 QU each
 
     const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000000ULL);
     EXPECT_EQ((int)qpipe.reserve(BUYER, BUYER_EVM, offerId, 200000000000ULL).returnCode, (int)QPIPE_ERR_LIMITS);   // above per-trade cap
@@ -1195,13 +1196,29 @@ TEST(ContractQPipe, EndEpochBurnsAndPaysShareholdersAndListsOffers)
     ASSERT_EQ(fee, 150000LL);
 
     const sint64 a0 = qpipe.balance(SH_A);
+    setContractFeeReserve(QPIPE_CONTRACT_INDEX, 2 * (sint64)QPIPE_DEFAULT_RESERVE_TARGET);   // above the reserve target
     qpipe.endEpoch();
     QPIPE::GetInfo_output info = qpipe.getInfo();
-    EXPECT_EQ(info.totalBurned, 30000LL);                                      // 20% burned
+    EXPECT_EQ(info.totalActionFees, 100LL);                                    // the proof's
+    EXPECT_EQ(info.totalBurned - info.totalActionFees, 30000LL);               // 20% burned
     const sint64 perShare = 120000 / NUMBER_OF_COMPUTORS;
     EXPECT_EQ(info.totalDividends, perShare * NUMBER_OF_COMPUTORS);
     EXPECT_EQ(qpipe.balance(SH_A) - a0, perShare * 300);
-    EXPECT_EQ(info.pendingFees, fee - info.totalBurned - info.totalDividends);
+    EXPECT_EQ(info.pendingFees, fee - (info.totalBurned - info.totalActionFees) - info.totalDividends);
+
+    // below the reserve target, END_EPOCH burns as much as needed first: here all of it, and nothing is paid out
+    QPIPE::Reserve_output r2 = qpipe.reserve(BUYER, BUYER_EVM, offerId, 50000000ULL);
+    QPIPE::SubmitPayment_output s2 = qpipe.submit(BUYER, r2.reservationId, 2);
+    qpipe.notify(s2.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r2.requiredMicro, 6));
+    const sint64 pending2 = qpipe.getInfo().pendingFees;
+    setContractFeeReserve(QPIPE_CONTRACT_INDEX, 1000);                         // far below the target, but still running
+    const sint64 burned1 = info.totalBurned, dividends1 = info.totalDividends;
+    qpipe.endEpoch();
+    info = qpipe.getInfo();
+    EXPECT_EQ(info.totalBurned - burned1, pending2 + 100);                     // every fee, plus the second proof's action fee
+    EXPECT_EQ(info.totalDividends, dividends1);
+    EXPECT_EQ(info.pendingFees, 0LL);
+    EXPECT_EQ(info.feeReserve, 1000 + pending2);                               // burned into this contract's own reserve
 }
 
 // ------------------------------------------------------------------ real mainnet replies
@@ -1341,7 +1358,7 @@ TEST(ContractQPipe, RailRequiredOnTokensOffersAndRequests)
     const sint64 seller0 = qpipe.balance(SELLER);
     co.rail = 2;
     EXPECT_EQ((int)qpipe.createOffer(co, SELLER, 500000000).returnCode, (int)QPIPE_ERR_ADDRESS);
-    EXPECT_EQ(qpipe.balance(SELLER), seller0);
+    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 100);
     QPIPE::CreateBuyRequest_input br;
     setMemory(br, 0);
     br.buyerAddr = BUYER_EVM; br.price = 740000; br.quWanted = 100000000ULL; br.minFill = 1000000; br.maxFill = 100000000ULL;
@@ -1398,7 +1415,7 @@ TEST(ContractQPipe, EvmPaymentRefMustBeZeroPadded)
     QPIPE::SubmitPayment_output s = qpipe.submitPaymentRaw(in, BUYER, PROOF_FEE);
     EXPECT_EQ((int)s.returnCode, (int)QPIPE_ERR_INVALID_INPUT);
     EXPECT_EQ(s.queryId, (sint64)NULL_INDEX);
-    EXPECT_EQ(qpipe.balance(BUYER), buyer0);                                   // fee refunded, no query sent
+    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 100);                             // refunded less the action fee, no query sent
     EXPECT_EQ((int)qpipe.reservation(r.reservationId).status, (int)QPIPE_RES_RESERVED);
     in.paymentRef.set(40, 0);
     EXPECT_EQ((int)qpipe.submitPaymentRaw(in, BUYER, PROOF_FEE).returnCode, (int)QPIPE_OK);
@@ -1663,7 +1680,7 @@ TEST(ContractQPipe, ProofRulesAndNonces)
     const sint64 buyer0 = qpipe.balance(BUYER);
     EXPECT_EQ((int)qpipe.submit(BUYER, r1.reservationId, 1, 0).returnCode, (int)QPIPE_ERR_INVALID_INPUT);   // Transfer can't be log 0
     EXPECT_EQ((int)qpipe.submit(BUYER, r1.reservationId, txHash(1), 1, ORACLE_FEE).returnCode, (int)QPIPE_ERR_FEE);   // two queries
-    EXPECT_EQ(qpipe.balance(BUYER), buyer0);
+    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 200);
 }
 
 // EURC (euro) and USDC (dollar) can't share an offer or buy request: each has one price.
@@ -1724,7 +1741,7 @@ TEST(ContractQPipe, TestnetTokensCanNeverBeListed)
     EXPECT_TRUE(OI::EvmLogRead::isSupportedChain(t.chainId));
     const sint64 b0 = qpipe.balance(SELLER);
     EXPECT_EQ((int)qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_INVALID_INPUT);
-    EXPECT_EQ(qpipe.balance(SELLER), b0);
+    EXPECT_EQ(qpipe.balance(SELLER), b0 - 100);
     t.chainId = QPIPE_TESTNET_BASE_SEPOLIA;
     EXPECT_EQ((int)qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_INVALID_INPUT);
     t.chainId = OI::EvmLogRead::ChainId::base;
@@ -1771,7 +1788,7 @@ TEST(ContractQPipe, PriceFeedSubscriptionPaysOncePerEpoch)
     EXPECT_NE(oracleEngine.getOracleSubscription((sint32)s.subscriptionId), nullptr);
     EXPECT_EQ(qpipe.balance(KEEPER), b0 - fee);
     EXPECT_EQ((int)qpipe.subscribePriceFeed(KEEPER, fee).returnCode, (int)QPIPE_ERR_WRONG_STATE);
-    EXPECT_EQ(qpipe.balance(KEEPER), b0 - fee);
+    EXPECT_EQ(qpipe.balance(KEEPER), b0 - fee - 100);
     // epoch rollover, in the order the node performs it
     qpipe.endEpoch();
     oracleEngine.beginEpoch();
@@ -1854,7 +1871,7 @@ TEST(ContractQPipe, PriceGuardWorksAsStopLoss)
     ASSERT_EQ((int)o.returnCode, (int)QPIPE_OK);
     const sint64 b0 = qpipe.balance(BUYER);
     EXPECT_EQ((int)qpipe.reserve(BUYER, evmAddress(0x81), o.offerId, 1000000000ULL, 2).returnCode, (int)QPIPE_ERR_PRICE_GUARD);
-    EXPECT_EQ(qpipe.balance(BUYER), b0);
+    EXPECT_EQ(qpipe.balance(BUYER), b0 - 100);
     qpipe.setMarket(340000);
     QPIPE::Reserve_output r = qpipe.reserve(BUYER, evmAddress(0x81), o.offerId, 1000000000ULL, 2);
     ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
@@ -2136,14 +2153,14 @@ TEST(ContractQPipe, TokenCandidateRegistrationIsValidatedAndImmutable)
     setMemory(dup, 0);
     dup.rail = QPIPE_RAIL_EVM_LOG; dup.address = wordFromAddress("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"); dup.chainId = OI::EvmLogRead::ChainId::base; dup.decimals = 6;
     EXPECT_EQ((int)qpipe.registerCandidate(dup, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_TOKEN);         // already whitelisted
-    EXPECT_EQ(qpipe.balance(SELLER), seller0);                                                                          // every failure refunded
+    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 500);                                                                    // five refusals, 100 QU each
 
     t.address = evmAddress(0x77);
     const sint64 contract0 = qpipe.contractBalance();
     QPIPE::RegisterTokenCandidate_output r = qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE + 7);
     ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
     EXPECT_EQ(r.candidateId, 1ULL);
-    EXPECT_EQ(seller0 - qpipe.balance(SELLER), QPIPE_DEFAULT_CANDIDATE_FEE);          // fee burned, excess back
+    EXPECT_EQ(seller0 - qpipe.balance(SELLER), QPIPE_DEFAULT_CANDIDATE_FEE + 500);    // fee burned, excess back (plus the refusals above)
     EXPECT_EQ(qpipe.contractBalance(), contract0);
     EXPECT_EQ((int)qpipe.registerCandidate(t, ATTACKER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_TOKEN);   // can't queue twice
     QPIPE::GetTokenCandidates_output c = qpipe.getCandidates();
@@ -2204,7 +2221,7 @@ TEST(ContractQPipe, ExpiredCandidateCannotBeActivatedAndSlotsRecycle)
     t.address = evmAddress(0xC0);
     const sint64 seller0 = qpipe.balance(SELLER);
     EXPECT_EQ((int)qpipe.registerCandidate(t, SELLER, QPIPE_DEFAULT_CANDIDATE_FEE).returnCode, (int)QPIPE_ERR_CAPACITY);
-    EXPECT_EQ(qpipe.balance(SELLER), seller0);
+    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 100);
     for (uint64 e = 0; e <= QPIPE_CANDIDATE_KEEP_EPOCHS; e++)
         qpipe.endEpoch();                                                      // candidates age out
     const uint16 idx = qpipe.propose(SH_A, QPIPE_GOV_ACTIVATE_CANDIDATE, (sint64)firstId);
@@ -2292,7 +2309,7 @@ TEST(ContractQPipe, PipeDeliversQuWhenTheSwapCannotMeetTheMinimum)
     // a minimum QSwap can't meet now is refused before the buyer pays
     const sint64 before = qpipe.balance(BUYER);
     EXPECT_EQ((int)qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, name, expected + 1).returnCode, (int)QPIPE_ERR_SWAP);
-    EXPECT_EQ(qpipe.balance(BUYER), before);                                // bond returned
+    EXPECT_EQ(qpipe.balance(BUYER), before - 100);                          // bond returned, less the action fee
 
     // exactly the quote is accepted; then someone else buys on QSwap and the price moves past it before settlement
     QPIPE::Reserve_output r = qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, name, expected);
@@ -2319,7 +2336,7 @@ TEST(ContractQPipe, PipeTargetMustBeAQswapPool)
     const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
     const sint64 buyer0 = qpipe.balance(BUYER);
     EXPECT_EQ((int)qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, assetNameFromString("NOPOOL"), 1).returnCode, (int)QPIPE_ERR_SWAP);
-    EXPECT_EQ(qpipe.balance(BUYER), buyer0);                                // bond returned
+    EXPECT_EQ(qpipe.balance(BUYER), buyer0 - 100);                          // bond returned, less the action fee
 }
 
 // ------------------------------------------------------------------ found by the fuzz test
@@ -2530,4 +2547,103 @@ TEST(ContractQPipe, SellerConfirmsWhileVerifying)
     EXPECT_EQ(qpipe.balance(BUYER), buyer1);
     EXPECT_EQ(qpipe.getInfo().totalTrades, 1ULL);
     EXPECT_FALSE(qpipe.isPaymentUsed(txHash(77), OI::EvmLogRead::ChainId::arbitrum, 3));
+}
+
+// ---------------------------------------------------- frontend fee and table exhaustion (real QPI)
+
+// A taker's frontend is paid on settlement only, out of the QU the buyer receives.
+TEST(ContractQPipe, FrontendFeeIsPaidOnSettlementOnly)
+{
+    ContractTestingQPipe qpipe;
+    qpipe.setupTokens();
+    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reserve_input in;
+    setMemory(in, 0);
+    in.buyerAddr = BUYER_EVM; in.offerId = offerId; in.quAmount = 50000000ULL; in.frontend = FRONTEND; in.frontendFeeBps = 50;
+    in.frontendFeeBps = QPIPE_MAX_FRONTEND_FEE_BPS + 1;
+    EXPECT_EQ((int)qpipe.reserveRaw(in, BUYER, 500000).returnCode, (int)QPIPE_ERR_INVALID_INPUT);   // over the fixed cap
+    in.frontendFeeBps = 50;
+    QPIPE::Reserve_output r = qpipe.reserveRaw(in, BUYER, 500000);
+    ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
+    QPIPE::SubmitPayment_output s = qpipe.submit(BUYER, r.reservationId, 1);
+    const sint64 buyer0 = qpipe.balance(BUYER), frontend0 = qpipe.balance(FRONTEND);
+    qpipe.notify(s.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r.requiredMicro, 6));
+    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
+    EXPECT_EQ(qpipe.balance(FRONTEND) - frontend0, 250000LL);
+    EXPECT_EQ(qpipe.balance(BUYER) - buyer0, 50000000LL - 150000 - 250000 + 500000);
+    EXPECT_EQ(qpipe.getInfo().totalFrontendFees, 250000LL);
+
+    QPIPE::Reserve_output r2 = qpipe.reserveRaw(in, BUYER, 500000);                // this one is never paid
+    ASSERT_EQ((int)r2.returnCode, (int)QPIPE_OK);
+    system.tick += 1801;
+    EXPECT_EQ((int)qpipe.expire(r2.reservationId, KEEPER).returnCode, (int)QPIPE_OK);
+    EXPECT_EQ(qpipe.balance(FRONTEND) - frontend0, 250000LL);                  // nothing more for an unpaid one
+}
+
+// A full used-payments table must never turn a valid payment into a buyer failure.
+TEST(ContractQPipe, UsedPaymentsTableFullStillSettles)
+{
+    ContractTestingQPipe qpipe;
+    qpipe.setupTokens();
+    for (uint64 i = 0; i < QPIPE_MAX_USED_PAYMENTS; i++)
+    {
+        if (qpipe.state()->usedPayments.set(id(i + 1, 9, 9, 9), (uint16)system.epoch) == NULL_INDEX)
+            break;
+    }
+    ASSERT_GE(qpipe.state()->usedPayments.population(), QPIPE_MAX_USED_PAYMENTS - 1);
+    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reserve_output r = qpipe.reserve(BUYER, BUYER_EVM, offerId, 50000000ULL);
+    QPIPE::SubmitPayment_output s = qpipe.submit(BUYER, r.reservationId, 1);
+    const sint64 buyer0 = qpipe.balance(BUYER);
+    qpipe.notify(s.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r.requiredMicro, 6));
+    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
+    EXPECT_EQ(qpipe.balance(BUYER) - buyer0, 50000000LL - 150000 + 500000);
+}
+
+// With no room to record a stranded asset, the pipe isn't tried: the buyer gets QU and nothing is left in the contract.
+TEST(ContractQPipe, StrandedTableFullDeliversQuInstead)
+{
+    ContractTestingQPipe qpipe;
+    qpipe.setupTokens();
+    const uint64 name = assetNameFromString("PIPED");
+    qpipe.openPool(name, 500000000000LL, 1000000000000LL);
+    QPIPE::StrandedAsset st;
+    setMemory(st, 0);
+    st.owner = KEEPER; st.assetIssuer = ASSET_ISSUER; st.assetName = name; st.amount = 1;
+    for (uint64 i = 1; i <= QPIPE_MAX_STRANDED; i++)
+    {
+        if (qpipe.state()->stranded.set(1000 + i, st) == NULL_INDEX)
+            break;
+    }
+    const uint64 offerId = qpipe.offer(SELLER, SELLER_EVM, 500000000ULL);
+    QPIPE::Reserve_output r = qpipe.reservePipe(BUYER, BUYER_EVM, offerId, 50000000ULL, name, 1);
+    ASSERT_EQ((int)r.returnCode, (int)QPIPE_OK);
+    QPIPE::SubmitPayment_output s = qpipe.submit(BUYER, r.reservationId, 1);
+    const sint64 buyer0 = qpipe.balance(BUYER);
+    qpipe.notify(s.queryId, ORACLE_QUERY_STATUS_SUCCESS, transferLog(USDT_ARB, BUYER_EVM, SELLER_EVM, r.requiredMicro, 6));
+    EXPECT_FALSE(qpipe.reservationExists(r.reservationId));
+    EXPECT_EQ(qpipe.assetHeld(name, BUYER), 0);
+    EXPECT_EQ(qpipe.assetHeld(name, QPIPE_CONTRACT_ID), 0);
+    EXPECT_EQ(qpipe.balance(BUYER) - buyer0, 50000000LL - 150000 + 500000);
+}
+
+// A full offer table evicts its smallest idle offer (QU returned in full) for a larger one; a reserved offer stays.
+TEST(ContractQPipe, OfferTableFullEvictsTheSmallestIdleOffer)
+{
+    ContractTestingQPipe qpipe;
+    qpipe.setupTokens();
+    const uint64 first = qpipe.offer(ATTACKER, ATTACKER_EVM, 2000000ULL);
+    ASSERT_EQ((int)qpipe.reserve(BUYER, BUYER_EVM, first, 2000000ULL).returnCode, (int)QPIPE_OK);
+    for (uint64 i = 1; i < QPIPE_MAX_OFFERS; i++)
+        qpipe.offer(ATTACKER, ATTACKER_EVM, 2000000ULL + i);
+    ASSERT_EQ(qpipe.state()->offers.population(), QPIPE_MAX_OFFERS);
+    const sint64 attacker0 = qpipe.balance(ATTACKER), seller0 = qpipe.balance(SELLER);
+    EXPECT_EQ((int)qpipe.createOffer(qpipe.offerInput(SELLER_EVM, 740000, 3), SELLER, 2000000).returnCode, (int)QPIPE_ERR_CAPACITY);
+    EXPECT_EQ(qpipe.balance(SELLER), seller0 - 100);
+    QPIPE::CreateOffer_output o = qpipe.createOffer(qpipe.offerInput(SELLER_EVM, 740000, 3), SELLER, 500000000);
+    ASSERT_EQ((int)o.returnCode, (int)QPIPE_OK);
+    EXPECT_EQ(qpipe.balance(ATTACKER) - attacker0, 2000001LL);
+    EXPECT_TRUE(qpipe.getOffer(first).found);
+    EXPECT_FALSE(qpipe.getOffer(first + 1).found);
+    EXPECT_EQ(qpipe.getInfo().totalEvicted, 1ULL);
 }
