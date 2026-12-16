@@ -1,4 +1,10 @@
-# QPipe: trustless peer-to-peer QU ⇄ stablecoin swaps on Qubic, verified by oracles
+# QPipe: release value on Qubic when something is proven elsewhere
+
+QPipe holds QU in a contract and releases it only when Qubic's oracles prove that an agreed event happened outside Qubic. Nobody holds both sides, and nobody has to trust the other party.
+
+**The first use is payments.** At launch QPipe has one rail: a USDC or EURC payment on an EVM chain, proven through Qubic's `EvmLogRead` oracle. That makes it a way for two people to trade QU for stablecoins directly. EVM payments are the natural first rail because the oracle already exists, stablecoin transfers can be proven exactly, and they're what people most often need. Each new Qubic oracle can add a rail through its own proposal, without touching open trades (see the proposal's *Built to grow*).
+
+Built for everyday amounts; it works alongside exchanges, bridges and QSwap rather than replacing them.
 
 | File | What it is |
 |---|---|

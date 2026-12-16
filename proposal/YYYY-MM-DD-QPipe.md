@@ -13,7 +13,7 @@ Allow deployment of the QPipe smart contract on Qubic.
 
 ## Executive Summary
 
-QPipe is a peer-to-peer desk for trading QU against stablecoins (Circle's USDC and EURC at launch) without a bridge. QU is locked in the contract; the stablecoin moves wallet to wallet on another chain; the contract proves each payment itself through Qubic's own `EvmLogRead` oracle and only then releases the QU. This is an initial deployment proposal: the contract does not yet exist on-chain and changes nothing in any existing contract.
+QPipe is a contract that releases QU when a Qubic oracle proves something happened on another chain. This proposal deploys it with one proof, a stablecoin payment on an EVM chain read through `EvmLogRead`, so its first job is direct QU ⇄ USDC/EURC trades between two people: QU waits in the contract, the payment goes wallet to wallet, and the QU is released once the payment is proven. This is an initial deployment proposal: the contract does not yet exist on-chain and changes nothing in any existing contract.
 
 - **No custody of stablecoins.** No vault, no wrapped token, no multisig holding user funds. The contract never touches the stablecoin
 - **No admin.** Nobody, including the authors, can move user funds or change a setting alone. Every change is a QPIPE shareholder vote, applied only inside hard limits written into the code
@@ -31,9 +31,33 @@ QPipe is a peer-to-peer desk for trading QU against stablecoins (Circle's USDC a
 
 ## Why it is needed
 
-Qubic has no dollar stablecoin on-chain, so moving between QU and stablecoins today means a centralised exchange.
+Qubic contracts can now learn what happens on other chains through oracles, but there's no simple contract that turns that proof into a release of value. The most direct need is stablecoins: Qubic has none on-chain, and today moving between QU and a stablecoin means having an account somewhere. QPipe fills that with the oracle Qubic already has, and the same pattern is ready for each oracle that follows.
 
-A bridge that brings stablecoins in would hold a vault of user funds, the most-attacked design in crypto. QPipe avoids custody entirely: each trade is a direct wallet-to-wallet payment, proven on-chain.
+EVM stablecoin payments are the natural first rail: `EvmLogRead` already exists, a USDC or EURC transfer can be matched exactly, and it is what people most often need. QPipe never holds the stablecoin; each payment goes straight from buyer to seller and is proven on-chain.
+
+## Built to grow: what the same design can do next
+
+QPipe's core idea is general: **lock value on Qubic, release it when an oracle proves something happened elsewhere.** Today the "something" is a stablecoin payment. Each new Qubic oracle widens what can be proven, and so what can be built. None of this is promised or needed for launch; it shows where the design can go.
+
+**Inside QPipe** (each needs a computor-approved update; open trades are never touched):
+
+| Next step | Needs | What it adds |
+|---|---|---|
+| USDT on Tron, USDC on Solana | A Qubic oracle for those chains | The biggest stablecoin markets, as new rails |
+| Native Bitcoin and Dogecoin | A transaction-read oracle for each (core already has a Dogecoin interface for mining) | QU for BTC or DOGE, peer to peer, with no wrapped coins |
+| Sell Qubic tokens, not just QU | Contract update only | Any QX or QSwap token sold directly for stablecoins: an on-ramp for every Qubic project |
+| Reverse pipe | Contract update only | A seller offers a token instead of QU; QPipe swaps it to QU on QSwap when the offer is taken (the launch pipe already works the other way, for buyers) |
+| Recurring buys | App only (buy requests already fill in parts) | Dollar-cost averaging into QU at market price ± margin |
+
+**The same pattern in new contracts** (each a separate proposal, judged on its own merits, including its own legal review, so QPipe itself stays a plain peer-to-peer swap):
+
+- **Event outcomes**, once an event or sports-results oracle exists: two people lock QU on opposite outcomes and the oracle's result pays the winner. Prediction markets work the same way. Wagering is regulated in most places, so this would be its own contract and its own decision.
+- **Parametric cover**: a payout released automatically when an oracle reports a flight delay, a weather reading or a price crossing a threshold.
+- **Work and bounties**: funds locked for a task and released when an HTTP-read oracle confirms it was done, such as a pull request merged or a delivery marked complete by a courier's tracking page.
+- **Goods marketplace**: a buyer's payment held until delivery is confirmed, with the same bond and expiry rules QPipe uses.
+- **Pay any Qubic app in stablecoins**: other contracts could accept a proven USDC or EURC payment instead of QU, so users without QU can still use Qubic services.
+
+Every one of these reuses what QPipe already has and has tested: exact-amount checks, replay protection, bonds and expiry, oracle-failure rules and shareholder governance. QPipe is the first, simplest use of a building block the Qubic ecosystem can keep reusing.
 
 ## How a trade works
 
@@ -92,30 +116,6 @@ Rules any new rail must follow:
 3. **Same failure rules.** A payment that fails its check counts as a buyer failure; an outage of the checking service never does.
 4. **The oracle route stays** until computors decide otherwise.
 
-## Built to grow: what the same design can do next
-
-QPipe's core idea is general: **lock value on Qubic, release it when an oracle proves something happened elsewhere.** Today the "something" is a stablecoin payment. Each new Qubic oracle widens what can be proven, and so what can be built. None of this is promised or needed for launch; it shows where the design can go.
-
-**Inside QPipe** (each needs a computor-approved update; open trades are never touched):
-
-| Next step | Needs | What it adds |
-|---|---|---|
-| USDT on Tron, USDC on Solana | A Qubic oracle for those chains | The biggest stablecoin markets, as new rails |
-| Native Bitcoin and Dogecoin | A transaction-read oracle for each (core already has a Dogecoin interface for mining) | QU for BTC or DOGE, peer to peer, with no wrapped coins |
-| Sell Qubic tokens, not just QU | Contract update only | Any QX or QSwap token sold directly for stablecoins: an on-ramp for every Qubic project |
-| Reverse pipe | Contract update only | A seller offers a token instead of QU; QPipe swaps it to QU on QSwap when the offer is taken (the launch pipe already works the other way, for buyers) |
-| Recurring buys | App only (buy requests already fill in parts) | Dollar-cost averaging into QU at market price ± margin |
-
-**The same pattern in new contracts** (each a separate proposal, judged on its own merits, including its own legal review, so QPipe itself stays a plain peer-to-peer swap):
-
-- **Event outcomes**, once an event or sports-results oracle exists: two people lock QU on opposite outcomes and the oracle's result pays the winner. Prediction markets work the same way. Wagering is regulated in most places, so this would be its own contract and its own decision.
-- **Parametric cover**: a payout released automatically when an oracle reports a flight delay, a weather reading or a price crossing a threshold.
-- **Work and bounties**: funds locked for a task and released when an HTTP-read oracle confirms it was done, such as a pull request merged or a delivery marked complete by a courier's tracking page.
-- **Goods marketplace**: a buyer's payment held until delivery is confirmed, with the same bond and expiry rules QPipe uses.
-- **Pay any Qubic app in stablecoins**: other contracts could accept a proven USDC or EURC payment instead of QU, so users without QU can still use Qubic services.
-
-Every one of these reuses what QPipe already has and has tested: exact-amount checks, replay protection, bonds and expiry, oracle-failure rules and shareholder governance. QPipe is the first, simplest use of a building block the Qubic ecosystem can keep reusing.
-
 ## Payment verification (EVM rail)
 
 **Why a plain transfer isn't enough.** The oracle confirms that address A sent address B an amount, but not when, and a Qubic contract can't check an Ethereum signature. With plain transfers, someone could name another person's address as theirs, size a trade to match an old A → seller transfer, and claim it. QPipe closes this by requiring every payment to carry a 32-byte **nonce** derived from the reservation itself (id, addresses, amount, chain, tick). No transaction made before the reservation can contain it. Each token says how the payment carries it:
@@ -159,7 +159,7 @@ A buyer who wants a Qubic asset rather than QU doesn't need a second trade. When
 
 ## On-chain market data
 
-So trading apps can show a price chart, a trade history and an order book without relying on any exchange or outside API, QPipe keeps a little market data itself: the QUBIC/USDT price from Qubic's Price oracle sampled about every 15 minutes (the last 512 samples, about 5 days), and its last 128 settled trades (price, amount, stablecoin and side). Both are small fixed rings read by free functions; the order book comes from the open offers and buy requests the contract already holds.
+So apps can show a price chart, a trade history and the open offers without relying on any outside API, QPipe keeps a little market data itself: the QUBIC/USDT price from Qubic's Price oracle sampled about every 15 minutes (the last 512 samples, about 5 days), and its last 128 settled trades (price, amount, stablecoin and side). Both are small fixed rings read by free functions; the list of open offers and buy requests comes from what the contract already holds.
 
 ## Failure handling
 
