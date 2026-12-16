@@ -57,6 +57,23 @@ Each proposal is yes/no on one variable. It passes with two-thirds of the 676 sh
 
 **New tokens:** `RegisterTokenCandidate` (anyone; the candidate fee, 1B QU at launch, is burned and adjustable by vote via variable 15 within 100M–100B) validates the address format and chain and stores the token unchangeably with a unique id; shareholders then vote variable 12 with that id. The launch whitelist (9 tokens: USDC on 6 chains, EURC on Ethereum, Base and Avalanche) is fixed in `INITIALIZE`; every token records its currency (USD or EUR) and an offer or buy request may only accept one currency, because it has one price; each address is checked byte for byte by the `LaunchWhitelistIsFixedAndCorrect` test.
 
+**How shareholders vote.** Most shareholders won't use a command line, so qpipe.org has a Governance page (see the design canvas). They connect the Qubic Wallet over WalletConnect, or MetaMask with the Qubic Snap, and get:
+- their voting power and the epoch-end countdown
+- each open proposal in plain words, with its tally against the 451-voting and 226-yes thresholds and Yes/No buttons
+- a proposal form that refuses out-of-limit values and shows the 1M QU fee
+- for each signature, what is being signed: contract, action, proposal, and 0 QU sent
+
+The page only builds standard shareholder transactions (procedures 65534 and 65535) for the user's wallet to sign. Anyone can vote without it:
+
+```sh
+qubic-cli -seed <SEED> -nodeip <IP> -setshareholderproposal 32 "Variable|2:18,500|https://github.com/0racl-lab/qpipe/discussions/1"
+qubic-cli -getshareholderproposals 32 active
+qubic-cli -seed <SEED> -nodeip <IP> -shareholdervote 32 <PROPOSAL_INDEX> 1     # 1 = yes, 0 = no
+qubic-cli -getshareholderresults 32 <PROPOSAL_INDEX>
+```
+
+`Variable|2:18,500` means "setting 18, set to 500". Index 32 is the patch's placeholder until the PR fixes the real one. Before the vote, check on testnet that wallets display these calls readably.
+
 ## Fees, the execution fee reserve and full tables
 
 **Taker fee.** 0.3% of each trade, paid by the taker on settlement only. At the end of each epoch `burnPercent` (20% at launch) of the collected fees is burned and the rest is paid to QPIPE shareholders.

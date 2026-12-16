@@ -181,6 +181,15 @@ There is no admin identity in QPipe. Settings change only through Qubic's standa
 - **New tokens:** anyone registers a token as a candidate for a burned fee (1B QU at launch, so filling the 16 candidate slots to block real proposals is costly; shareholders can set it between 100M and 100B QU as the QU price moves); the contract validates its address format and chain and stores it unchangeably. Shareholders then vote to activate "candidate #N", so they vote on exactly that token. Unused candidates expire after 4 epochs; ids are never reused
 - **Disabling a token** (for example if an issuer is compromised) is also a vote, and blocks new trades only; open reservations still settle against the stored token
 
+**How shareholders vote, without the command line.** qpipe.org will have a Governance page. A shareholder connects the Qubic Wallet (WalletConnect) or MetaMask with the Qubic Snap and sees:
+- how many votes they hold
+- each open proposal in plain words ("Raise the action fee from 100 QU to 500 QU"), with the allowed range, the proposer's link, the running tally against the two thresholds, and a countdown to the epoch end
+- Yes and No buttons, with an option to split their votes
+
+A form for new proposals refuses values outside the contract's limits before anything is sent, and shows the 1M QU fee. Token votes show the token and router addresses linked to the explorer. Before the wallet opens, the page spells out what will be signed: the contract, the action, the proposal and that no QU is sent.
+
+The page only prepares standard Qubic shareholder transactions (procedures 65534 and 65535) for the user's own wallet to sign. It holds no keys and has no special rights, and anyone can build another one. If qpipe.org went offline, shareholders could still propose and vote with any Qubic wallet or qubic-cli (`-setshareholderproposal`, `-shareholdervote`), so the page never becomes a point of control.
+
 ## Fees and revenue
 
 | Source | Amount | Destination |
