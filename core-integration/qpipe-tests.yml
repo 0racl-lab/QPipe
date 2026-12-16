@@ -1,0 +1,51 @@
+# Runs the QPipe core tests on GitHub's free Windows machines, in your own fork of qubic/core.
+# Put this file at .github/workflows/qpipe-tests.yml in the fork. Keep it OUT of the pull request
+# to qubic/core: it is only for testing (core's own BuildTests workflow builds but does not run tests).
+
+name: QPipeTests
+
+on:
+  push:
+    branches-ignore: [ "main", "develop" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qpipe-tests:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@v2
+
+    - name: Restore NuGet packages
+      run: nuget restore .
+
+    - name: Build the test project
+      run: msbuild /m /p:Configuration=Release /p:Platform=x64 . /t:test:Rebuild /warnaserror
+
+    - name: Run QPipe tests
+      shell: pwsh
+      run: |
+        $exe = Get-ChildItem -Path . -Recurse -Filter test.exe | Where-Object { $_.FullName -match 'Release' } | Select-Object -First 1
+        if (-not $exe) { Write-Error "test.exe not found"; exit 1 }
+        Write-Host "Running $($exe.FullName)"
+        Push-Location $exe.DirectoryName
+        & $exe.FullName --gtest_filter=ContractQPipe.* --gtest_output=xml:qpipe-results.xml
+        $code = $LASTEXITCODE
+        Pop-Location
+        Copy-Item (Join-Path $exe.DirectoryName 'qpipe-results.xml') . -ErrorAction SilentlyContinue
+        exit $code
+
+    - name: Upload results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: qpipe-test-results
+        path: qpipe-results.xml
+        if-no-files-found: ignore
