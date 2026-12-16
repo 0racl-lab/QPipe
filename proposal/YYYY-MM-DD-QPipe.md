@@ -211,7 +211,9 @@ A thief could sell QU here, as on any exchange or OTC desk. QPipe makes that har
 A payment counts only when 451 of 676 computors agree on the same finalized log. Value at risk is capped per trade and per offer until the oracle has a track record, and shareholders can raise the caps by vote. The independence of oracle machines' EVM data sources is the main open question for the core team, and the caps follow from it.
 
 **Will it run out of fuel?**
-Every Qubic contract pays for the computing it uses from its own balance, called the execution fee reserve. If that runs dry, the contract stops working. In Qubic, the way a contract tops up this balance is by burning QU: burned QU is destroyed, and the same amount is added to the contract's reserve.
+Every Qubic contract has an execution fee reserve: a separate allowance that core keeps for it, not the QU the contract holds. Computors report how much computing each contract used, and the agreed amount is taken from its reserve. Users' QU locked in QPipe is never touched by these fees. A contract adds to its reserve by burning QU: the QU is destroyed and the same amount is added to the reserve. Anyone can also top up any contract's reserve by burning QU for it through QUtil (`BurnQubicForContract`).
+
+If the reserve reaches zero, QPipe doesn't lose anything, but it pauses: calls to it are refused and the QU sent with them is returned, so no one can trade, cancel or settle until it's refilled. Its end-of-epoch step still runs, though, and that is where QPipe burns its fees, so it can refill itself at the next epoch end from fees it is already holding. Anyone can also refill it at any time through QUtil.
 
 So at the end of every epoch, QPipe burns 20% of the fees it collected that week to refill its own reserve and pays the other 80% to shareholders. Shareholders can change the 20% by vote. The more QPipe is used, the more fuel it earns, so busy weeks pay for themselves. The QU paid to register a new token candidate is burned the same way.
 
@@ -220,7 +222,7 @@ The IPO's burned bids are the starting reserve. Three more things stop it runnin
 - **A small action fee** (100 QU at launch, votable) on every proof, cancel and refused call, burned into the reserve, so nobody can make the contract work for free by sending calls it will refuse. Failures that aren't the caller's doing (the oracle refusing a proof's query) are still refunded in full.
 - **A quarter of every lapsed bond is burned.** So reserving your own offer from a second wallet, to clog the reservation table, costs QU every time.
 
-QPipe's routine work is light. Its heaviest job is clearing out old payment records (they're kept for 52 epochs so a payment can never be claimed twice), and that only runs when the table holding them is three-quarters full, not every epoch.
+QPipe's routine work is light. Its heaviest job is clearing out old payment records (kept for 4 epochs as a second guard against a payment being claimed twice; the first is that every payment must carry its own trade's nonce), and that only runs when the table holding them is half full, not every epoch.
 
 **Is this a bridge?**
 No. Nothing is locked on the other chain, no wrapped token is minted, and no signer set holds funds. Each trade is two people paying each other, with Qubic checking the proof.
