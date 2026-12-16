@@ -79,6 +79,18 @@ Each proposal is yes/no on one variable. It passes with two-thirds of the 676 sh
 | Reservations | 8,192 | New reservations are refused until one closes. Filling it costs the bonds, a quarter of which burns as each lapses (`ReservationTableFullRefusesUntilOneCloses`) |
 | Token candidates | 16 | Refused; each slot costs the 1B QU candidate fee (burned) and frees after 4 epochs (`CandidateSlotsAreBoundedAndExpensive`) |
 
+## Who it's for, and limits
+
+QPipe is for **everyday amounts**: someone moving hundreds or a few thousand dollars between QU and stablecoins without an exchange account. **It is not built for whales.**
+- Fees grow with size: 0.3% taker fee, plus up to 0.5% for the app the taker uses (up to 0.8% in total), plus QSwap's fees and price impact when piping into an asset. Large centralised exchanges are often cheaper at volume
+- Trades are capped at 100B QU each and 1T QU per offer or request at launch (votable). Big amounts become many trades, each with its own stablecoin payment and gas, its own 2,100 QU proof and its own window, and only one open trade per buyer-seller address pair
+- Each trade locks a 1% buyer bond until it settles, and sellers' QU stays locked while their offer is open
+- Liquidity is only what people post: no market maker or order-book depth
+- The buyer pays first. A payment that lands after the reservation expires, or from an undeclared address, can't settle on-chain and depends on the seller confirming it
+- Each trade takes minutes (EVM finality plus the oracle)
+
+The proposal's *Known limits* section has the full list.
+
 ## Payment rails
 
 Every token, offer, buy request and reservation belongs to one **rail**: one kind of oracle proof.

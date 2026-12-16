@@ -265,6 +265,15 @@ Contract state is about 7.1 MB (7,108,816 bytes, measured against the real QPI; 
 
 ## Known limits
 
+**QPipe is built for everyday amounts, not whales.** It suits someone moving a few hundred or a few thousand dollars between QU and stablecoins without an exchange account. Large holders moving big sums will usually do better elsewhere, because:
+
+- **Costs grow with the trade.** The 0.3% taker fee is charged on every trade, and an app may add its own fee of up to 0.5%, so a taker can pay up to 0.8%. Large centralised exchanges often charge less, especially at volume tiers. Piping into a Qubic asset adds QSwap's 0.3%, its 100,000 QU flat fee and the price impact of the swap, which is large on shallow pools
+- **Big amounts must be split.** One trade is capped at 100B QU and one offer or request at 1T QU at launch (both votable). A large amount becomes many trades, and each needs its own stablecoin payment (its own gas, which is significant on Ethereum), its own proof (2,100 QU) and its own payment window. Only one trade can be open at a time between the same buyer address and seller address
+- **Capital is tied up.** The buyer locks a 1% bond for each trade until it settles, and a seller's QU stays locked in the offer until it is taken or cancelled
+- **Liquidity is only what people post.** There is no order book depth or market maker. A large order fills only if enough counterparties offer that size at that price, and splitting it across many sellers takes time while the market moves
+- **The buyer pays first.** Stablecoins go straight to the seller before the trade is proven. Oracle failures never count against the buyer and extend the grace period, and the seller can confirm a payment without a proof, but a payment that lands after the reservation has expired, or from a different address than the one declared, can't settle on-chain and relies on the seller's goodwill. The larger the payment, the more that matters
+- **No speed advantage.** Each trade waits for EVM finality and an oracle reply, so it takes minutes
+
 - At launch only EVM chains and EIP-3009 tokens (native USDC and EURC) are supported. Other ERC-20 tokens can be added by vote as router tokens once QPipeRouter is deployed on their chain. Tron, Solana and other chain families need their own Qubic payment oracles first
 - Router payments need an approval first (exact amount by default, so nothing stays approved), and a token that charges transfer fees can't settle
 - Buyers need a wallet that can sign EIP-712 typed data (MetaMask, Rabby, Coinbase Wallet and most WalletConnect wallets can); the app builds the signature request
