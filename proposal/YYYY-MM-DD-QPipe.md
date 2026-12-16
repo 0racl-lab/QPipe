@@ -31,13 +31,7 @@ QPipe is a peer-to-peer desk for trading QU against stablecoins (Circle's USDC a
 
 ## Why it is needed
 
-Qubic has no dollar stablecoin on-chain, so moving between QU and stablecoins today means a centralised exchange. The existing contracts don't fill the gap:
-
-| Existing option | Why it doesn't solve QU ⇄ stablecoins |
-|---|---|
-| Escrow (and QubicSwap's P2P page built on it) | Both sides of a swap must be Qubic assets; it can't see a payment on another chain |
-| Qswap / QX | Need a stablecoin token on Qubic to pair against; none exists |
-| VottunBridge | Moves QU out to Ethereum as a wrapped token; doesn't bring stablecoins in |
+Qubic has no dollar stablecoin on-chain, so moving between QU and stablecoins today means a centralised exchange.
 
 A bridge that brings stablecoins in would hold a vault of user funds, the most-attacked design in crypto. QPipe avoids custody entirely: each trade is a direct wallet-to-wallet payment, proven on-chain.
 

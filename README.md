@@ -121,22 +121,12 @@ Escrow, deadlines, bonds, the oracle-failure rule, replay protection and settlem
 2. **Index and epochs:** the patch uses index 32 (next free after QPUMP) and placeholder epoch 250. Set the real construction epoch (proposal epoch + 2) and re-check the index when you open the PR.
 3. **Router:** have `evm/src/QPipeRouter.sol` reviewed independently, deploy it on Sepolia and run a real router payment end to end, then deploy it on each mainnet chain (`evm/script/Deploy.s.sol`, same address everywhere), verify the source on each explorer, and register router tokens (USDT on Ethereum, Arbitrum, …) as candidates for a vote.
 4. **Verify the launch whitelist** (native USDC and EURC, from Circle's developer docs; confirm each EURC contract answers `version()` and `authorizationState` like USDC) once more against Circle's published list before opening the PR. The signed-payment proof itself is done: a real EIP-3009 payment on Base was read through the oracle (queries 197617372343828480 and 197617572059807744) and both test suites settle a reservation on those exact replies.
-5. **Run the core test file.** `test/contract_qpipe.cpp` is written and type-checked but needs one Windows run (Visual Studio 2022, `--gtest_filter=ContractQPipe.*`) before the PR. Fix anything it finds and re-run the mock suite and contract-verify.
+5. **Run the core test file in core's own build.** All 74 tests already pass against the real QPI on Linux (`test/devkit/`); give them one run in Visual Studio 2022 (`--gtest_filter=ContractQPipe.*`) or the PR's BuildTests workflow, since core builds with MSVC.
 6. **Ask the core developers** whether `EvmLogRead` is enabled for contract-initiated queries on mainnet, how independent the oracle machines' data sources are, and what the plans and interface shapes are for non-EVM payment oracles.
 7. **Independent audit** of the contract, with findings fixed and the report linked in the proposal. Bridges and value-holding contracts on Qubic have been audited before their votes.
 8. **Multi-node testnet run** against Ethereum Sepolia (supported by `EvmLogRead`), with full trades in both directions and a governance vote; publish the results.
 9. **Freeze the code.** Open the proposal only after the PR is approved; any significant change after the vote needs a second proposal.
 10. Fill in the links in the proposal, apply `core-integration/qpipe-core.patch` on a named `feature/YYYY-MM-DD-QPipe` from `develop`, open the PR, then submit the proposal through GQMPROP early in the epoch (before Sunday) so computors have time to read it. Plan IPO demand in advance: all 676 shares must sell or the contract isn't constructed.
-
-### Lessons from earlier proposals
-
-| What went wrong elsewhere | How QPipe handles it |
-|---|---|
-| Dependencies on outside services (e.g. an AI-API app) | None: QPI and core's own oracle only; no server, API, library or operator |
-| Thin first submissions resubmitted later (QTRY-V2: 63 lines, then 3,167 with code) | Full design, code, tests and real oracle evidence in the first submission |
-| Projects stalling when the team went quiet (Nostromo) | No admin, no milestones, no funding request: the contract runs and is governed without the authors |
-| Centralised control questioned on value-moving contracts (bridges moved to multisig + audit) | No admin at all; changes only by shareholder vote within hard limits; audit before the vote |
-| Exit routes for stolen funds after the October 2026 seed hack | Answered directly in the proposal's computor FAQ |
 
 ## Running the tests
 
